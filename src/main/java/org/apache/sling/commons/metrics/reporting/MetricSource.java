@@ -36,7 +36,10 @@ import org.osgi.framework.ServiceReference;
 @ConsumerType
 public interface MetricSource {
 
-    /** Logical registry name shared across reporting backends. */
+    /**
+     * Logical registry name shared across reporting backends.
+     * The Sling Web Console prefers projected metrics and retains native metrics absent from the projection.
+     */
     String NAME = "name";
     /** Optional priority compared before OSGi service ranking. */
     String PRIORITY = "metric.source.priority";

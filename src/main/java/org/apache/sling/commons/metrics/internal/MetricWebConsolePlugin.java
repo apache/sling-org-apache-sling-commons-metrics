@@ -466,22 +466,23 @@ public class MetricWebConsolePlugin extends HttpServlet
 
     MetricRegistry getConsolidatedRegistry() {
         MetricRegistry registry = new MetricRegistry();
-        var reporting = orderedSources.get();
-        Set<String> reported =
-                reporting.isEmpty() ? Collections.emptySet() : collectReportingSources(reporting, registry);
+        collectReportingSources(orderedSources.get(), registry);
+        Set<String> projectedNames = Set.copyOf(registry.getNames());
         registries.forEach((reference, nativeRegistry) -> {
             Object name = reference.getProperty(METRIC_REGISTRY_NAME);
             String prefix = name instanceof String logicalName ? logicalName + ":" : "";
-            if (!reported.contains(name)) {
-                mergeMetrics(registry, nativeRegistry, prefix);
-            }
+            mergeMetrics(registry, nativeRegistry, prefix, projectedNames);
         });
         return registry;
     }
 
-    private void mergeMetrics(MetricRegistry registry, MetricRegistry source, String prefix) {
+    private void mergeMetrics(
+            MetricRegistry registry, MetricRegistry source, String prefix, Set<String> projectedNames) {
         source.getMetrics().forEach((name, metric) -> {
             String qualifiedName = prefix + name;
+            if (projectedNames.contains(qualifiedName)) {
+                return;
+            }
             try {
                 registry.register(qualifiedName, metric);
             } catch (IllegalArgumentException ex) {
@@ -515,8 +516,11 @@ public class MetricWebConsolePlugin extends HttpServlet
         return ids;
     }
 
-    private Set<String> collectReportingSources(
+    private void collectReportingSources(
             List<Map.Entry<ServiceReference<MetricSource>, MetricSource>> sources, MetricRegistry registry) {
+        if (sources.isEmpty()) {
+            return;
+        }
         Set<Long> unnamedNative = unnamedNativeIds();
         Set<String> names = new HashSet<>();
         for (var entry : sources) {
@@ -532,7 +536,6 @@ public class MetricWebConsolePlugin extends HttpServlet
                 names.add(name);
             }
         }
-        return names;
     }
 
     /** Buffers a source so a failed collection cannot publish partial results. */
@@ -546,7 +549,7 @@ public class MetricWebConsolePlugin extends HttpServlet
             log.warn("Unable to collect metric source {}", name, e);
             return false;
         }
-        mergeMetrics(registry, staged, "");
+        mergeMetrics(registry, staged, "", Set.of());
         return true;
     }
 

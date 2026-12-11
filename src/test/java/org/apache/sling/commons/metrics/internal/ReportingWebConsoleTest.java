@@ -70,8 +70,8 @@ public class ReportingWebConsoleTest {
                 plugin.getConsolidatedRegistry().getCounters().get("oak:count").getCount());
         Assert.assertTrue(print(Format.TEXT).contains("other:count"));
         Assert.assertEquals(
-                3, ((Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("counters")).size());
-        Assert.assertFalse(print(Format.TEXT).contains("sling:nativeOnly"));
+                4, ((Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("counters")).size());
+        Assert.assertTrue(print(Format.TEXT).contains("sling:nativeOnly"));
 
         other.unregister();
         Assert.assertFalse(print(Format.JSON).contains("other:count"));
@@ -113,6 +113,52 @@ public class ReportingWebConsoleTest {
                 plugin.getConsolidatedRegistry().getCounters().get("oak:count").getCount());
         Assert.assertFalse(print(Format.JSON).contains("oak:partial"));
         Assert.assertTrue(print(Format.TEXT).contains("sling:native"));
+    }
+
+    @Test
+    public void keepsNativeMetersMissingFromASameNamedSource() {
+        MetricRegistry nativeRegistry = new MetricRegistry();
+        nativeRegistry.meter("events").mark(11);
+        nativeRegistry.counter("count").inc(11);
+        context.registerService(MetricRegistry.class, nativeRegistry, new Hashtable<>(Map.of("name", "sling")));
+
+        Assert.assertTrue(plugin.getConsolidatedRegistry().getMeters().containsKey("sling:events"));
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    sink.meter("events", "Meter", 11, Optional.empty());
+                    sink.counter("count", "Counter", 17);
+                },
+                new Hashtable<>(Map.of(MetricSource.NAME, "sling")));
+
+        Assert.assertTrue(plugin.getConsolidatedRegistry().getMeters().containsKey("sling:events"));
+        Assert.assertEquals(17, count("sling:count"));
+        Assert.assertTrue(print(Format.JSON).contains("sling:events"));
+        Assert.assertTrue(print(Format.TEXT).contains("sling:events"));
+    }
+
+    @Test
+    public void keepsMetricsUniqueToAnotherNativeRegistryWithTheSameName() {
+        MetricRegistry first = new MetricRegistry();
+        first.counter("count").inc(11);
+        var firstRegistration =
+                context.registerService(MetricRegistry.class, first, new Hashtable<>(Map.of("name", "shared")));
+        MetricRegistry second = new MetricRegistry();
+        second.counter("unique").inc(21);
+        context.registerService(MetricRegistry.class, second, new Hashtable<>(Map.of("name", "shared")));
+
+        Assert.assertEquals(21, count("shared:unique"));
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.counter("count", "Counter", 11),
+                new Hashtable<>(Map.of(
+                        MetricSource.NAME,
+                        "shared",
+                        MetricSource.ORIGINAL_SERVICE_ID,
+                        firstRegistration.getReference().getProperty(Constants.SERVICE_ID))));
+
+        Assert.assertTrue(plugin.getConsolidatedRegistry().getCounters().containsKey("shared:unique"));
+        Assert.assertEquals(21, count("shared:unique"));
     }
 
     @Test
