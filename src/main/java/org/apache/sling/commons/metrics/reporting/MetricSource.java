@@ -136,65 +136,26 @@ public interface MetricSource {
                 String name, String type, long count, Optional<Rates> rates, Distribution distribution, TimeUnit unit);
     }
 
-    /** Mean rate and moving averages, expressed as events per second. */
-    final class Rates {
-        private final double mean;
-        private final double oneMinute;
-        private final double fiveMinutes;
-        private final double fifteenMinutes;
+    /**
+     * Event rates per second.
+     * @param mean overall mean rate
+     * @param oneMinute one-minute moving average
+     * @param fiveMinutes five-minute moving average
+     * @param fifteenMinutes fifteen-minute moving average
+     */
+    @SuppressWarnings("java:S9398") // Keep the binary name used by reporting adapters.
+    record Rates(double mean, double oneMinute, double fiveMinutes, double fifteenMinutes) {}
 
-        /** Captures the overall mean and the 1-, 5-, and 15-minute rates in events per second. */
-        public Rates(double mean, double oneMinute, double fiveMinutes, double fifteenMinutes) {
-            this.mean = mean;
-            this.oneMinute = oneMinute;
-            this.fiveMinutes = fiveMinutes;
-            this.fifteenMinutes = fifteenMinutes;
-        }
-
-        /** @return overall mean rate */
-        public double mean() {
-            return mean;
-        }
-
-        /** @return one-minute moving average */
-        public double oneMinute() {
-            return oneMinute;
-        }
-
-        /** @return five-minute moving average */
-        public double fiveMinutes() {
-            return fiveMinutes;
-        }
-
-        /** @return fifteen-minute moving average */
-        public double fifteenMinutes() {
-            return fifteenMinutes;
-        }
-    }
-
-    /** Cumulative count for measurements at or below an upper bound. */
-    final class Bucket {
-        private final double upperBound;
-        private final long count;
-
-        /** Captures one cumulative histogram bucket, including the upper bound. */
-        public Bucket(double upperBound, long count) {
-            this.upperBound = upperBound;
-            this.count = count;
-        }
-
-        /** @return the inclusive upper bound */
-        public double upperBound() {
-            return upperBound;
-        }
-
-        /** @return the number of observations at or below the bound */
-        public long count() {
-            return count;
-        }
-    }
+    /**
+     * Cumulative histogram bucket.
+     * @param upperBound inclusive upper bound
+     * @param count observations at or below the bound
+     */
+    @SuppressWarnings("java:S9398") // Keep the binary name used by reporting adapters.
+    record Bucket(double upperBound, long count) {}
 
     /** Cumulative buckets and sum from the instrument, not estimates from a snapshot. */
+    @SuppressWarnings("java:S9398") // Keep the binary name used by reporting adapters.
     final class Buckets {
         private final List<Bucket> values;
         private final double sum;

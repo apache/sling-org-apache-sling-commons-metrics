@@ -270,8 +270,8 @@ public class ReportingWebConsoleTest {
         Assert.assertEquals(0.75, timer.sum(), 0);
         Assert.assertEquals(0.25, timer.values().get(0).upperBound(), 0);
         Assert.assertEquals(4, timer.values().get(0).count());
-        Assert.assertThrows(
-                UnsupportedOperationException.class, () -> timer.values().clear());
+        List<MetricSource.Bucket> captured = timer.values();
+        Assert.assertThrows(UnsupportedOperationException.class, captured::clear);
     }
 
     @Test
