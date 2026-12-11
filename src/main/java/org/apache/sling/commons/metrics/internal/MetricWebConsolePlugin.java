@@ -21,20 +21,24 @@ package org.apache.sling.commons.metrics.internal;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.PrintWriter;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.codahale.metrics.ConsoleReporter;
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Meter;
-import com.codahale.metrics.Metric;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Snapshot;
 import com.codahale.metrics.Timer;
@@ -45,7 +49,9 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.io.output.WriterOutputStream;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.inventory.InventoryPrinter;
+import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.osgi.framework.BundleContext;
+import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceReference;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
@@ -77,6 +83,11 @@ public class MetricWebConsolePlugin extends HttpServlet
     private final transient Logger log = LoggerFactory.getLogger(getClass());
     private final transient BundleContext context;
     private final transient ServiceTracker<MetricRegistry, MetricRegistry> tracker;
+    private final transient ServiceTracker<MetricSource, MetricSource> reportingTracker;
+    private static final String TEXT_CELL = "<td>%s</td>";
+    private final transient AtomicReference<List<Map.Entry<ServiceReference<MetricSource>, MetricSource>>>
+            orderedSources = new AtomicReference<>(List.of());
+    private final transient GaugeReads gaugeReads = new GaugeReads();
     private final transient ConcurrentMap<ServiceReference<MetricRegistry>, MetricRegistry> registries =
             new ConcurrentHashMap<>();
 
@@ -91,12 +102,36 @@ public class MetricWebConsolePlugin extends HttpServlet
         this.context = context;
         this.timeUnit = new MetricTimeUnits(rateUnit, durationUnit, specificRateUnits, specificDurationUnits);
         tracker = new ServiceTracker<>(context, MetricRegistry.class, this);
+        reportingTracker = new ServiceTracker<>(context, MetricSource.class, null) {
+            @Override
+            public MetricSource addingService(ServiceReference<MetricSource> reference) {
+                MetricSource source = super.addingService(reference);
+                if (source != null) {
+                    updateReportingSources(reference, source);
+                }
+                return source;
+            }
+
+            @Override
+            public void modifiedService(ServiceReference<MetricSource> reference, MetricSource source) {
+                updateReportingSources(reference, source);
+            }
+
+            @Override
+            public void removedService(ServiceReference<MetricSource> reference, MetricSource source) {
+                updateReportingSources(reference, null);
+                super.removedService(reference, source);
+            }
+        };
         tracker.open();
+        reportingTracker.open();
     }
 
     @Deactivate
     private void deactivate(BundleContext context) {
+        reportingTracker.close();
         tracker.close();
+        gaugeReads.close();
     }
 
     // ~--------------------------------------------< InventoryPrinter >
@@ -107,9 +142,15 @@ public class MetricWebConsolePlugin extends HttpServlet
             MetricRegistry registry = getConsolidatedRegistry();
             ConsoleReporter reporter = ConsoleReporter.forRegistry(registry)
                     .outputTo(new PrintStream(new WriterOutputStream(printWriter)))
+                    .filter((name, metric) -> !(metric instanceof Histogram histogram)
+                            || !ReportingRegistry.hasFractionalExtrema(histogram))
                     .build();
-            reporter.report();
-            reporter.close();
+            try {
+                reporter.report();
+                printFractionalHistograms(printWriter, registry.getHistograms());
+            } finally {
+                reporter.close();
+            }
         } else if (format == Format.JSON) {
             MetricRegistry registry = getConsolidatedRegistry();
             JSONReporter reporter = JSONReporter.forRegistry(registry)
@@ -125,7 +166,9 @@ public class MetricWebConsolePlugin extends HttpServlet
     @Override
     public MetricRegistry addingService(ServiceReference<MetricRegistry> serviceReference) {
         MetricRegistry registry = context.getService(serviceReference);
-        registries.put(serviceReference, registry);
+        if (registry != null) {
+            registries.put(serviceReference, registry);
+        }
         return registry;
     }
 
@@ -137,6 +180,7 @@ public class MetricWebConsolePlugin extends HttpServlet
     @Override
     public void removedService(ServiceReference<MetricRegistry> serviceReference, MetricRegistry registry) {
         registries.remove(serviceReference);
+        context.ungetService(serviceReference);
     }
 
     // ~----------------------------------------------< Servlet >
@@ -194,13 +238,13 @@ public class MetricWebConsolePlugin extends HttpServlet
             String rateUnit = "events/" + calculateRateUnit(timeUnit.rateFor(name));
             pw.printf("<tr class='%s ui-state-default'>%n", rowClass);
 
-            pw.printf("<td>%s</td>", name);
+            pw.printf(TEXT_CELL, htmlText(name));
             pw.printf("<td>%d</td>", m.getCount());
             pw.printf("<td>%f</td>", m.getMeanRate() * rateFactor);
             pw.printf("<td>%f</td>", m.getOneMinuteRate() * rateFactor);
             pw.printf("<td>%f</td>", m.getFiveMinuteRate() * rateFactor);
             pw.printf("<td>%f</td>", m.getFifteenMinuteRate() * rateFactor);
-            pw.printf("<td>%s</td>", rateUnit);
+            pw.printf(TEXT_CELL, rateUnit);
 
             pw.println("</tr>");
             rowClass = "odd".equals(rowClass) ? "even" : "odd";
@@ -258,7 +302,7 @@ public class MetricWebConsolePlugin extends HttpServlet
 
             pw.printf("<tr class='%s ui-state-default'>%n", rowClass);
 
-            pw.printf("<td>%s</td>", name);
+            pw.printf(TEXT_CELL, htmlText(name));
             pw.printf("<td>%d</td>", t.getCount());
             pw.printf("<td>%f</td>", t.getMeanRate() * rateFactor);
             pw.printf("<td>%f</td>", t.getOneMinuteRate() * rateFactor);
@@ -266,8 +310,8 @@ public class MetricWebConsolePlugin extends HttpServlet
             pw.printf("<td>%f</td>", t.getFifteenMinuteRate() * rateFactor);
 
             pw.printf("<td>%f</td>", s.getMedian() * durationFactor);
-            pw.printf("<td>%f</td>", s.getMin() * durationFactor);
-            pw.printf("<td>%f</td>", s.getMax() * durationFactor);
+            pw.printf("<td>%f</td>", ReportingRegistry.minimum(s).doubleValue() * durationFactor);
+            pw.printf("<td>%f</td>", ReportingRegistry.maximum(s).doubleValue() * durationFactor);
             pw.printf("<td>%f</td>", s.getMean() * durationFactor);
             pw.printf("<td>%f</td>", s.getStdDev() * durationFactor);
 
@@ -277,8 +321,8 @@ public class MetricWebConsolePlugin extends HttpServlet
             pw.printf("<td>%f</td>", s.get99thPercentile() * durationFactor);
             pw.printf("<td>%f</td>", s.get999thPercentile() * durationFactor);
 
-            pw.printf("<td>%s</td>", rateUnit);
-            pw.printf("<td>%s</td>", durationUnit);
+            pw.printf(TEXT_CELL, rateUnit);
+            pw.printf(TEXT_CELL, durationUnit);
 
             pw.println("</tr>");
             rowClass = "odd".equals(rowClass) ? "even" : "odd";
@@ -324,11 +368,11 @@ public class MetricWebConsolePlugin extends HttpServlet
 
             pw.printf("<tr class='%s ui-state-default'>%n", rowClass);
 
-            pw.printf("<td>%s</td>", name);
+            pw.printf(TEXT_CELL, htmlText(name));
             pw.printf("<td>%d</td>", h.getCount());
             pw.printf("<td>%f</td>", s.getMedian());
-            pw.printf("<td>%d</td>", s.getMin());
-            pw.printf("<td>%d</td>", s.getMax());
+            pw.printf(TEXT_CELL, ReportingRegistry.minimum(s));
+            pw.printf(TEXT_CELL, ReportingRegistry.maximum(s));
             pw.printf("<td>%f</td>", s.getMean());
             pw.printf("<td>%f</td>", s.getStdDev());
 
@@ -370,7 +414,7 @@ public class MetricWebConsolePlugin extends HttpServlet
 
             pw.printf("<tr class='%s ui-state-default'>%n", rowClass);
 
-            pw.printf("<td>%s</td>", name);
+            pw.printf(TEXT_CELL, htmlText(name));
             pw.printf("<td>%d</td>", c.getCount());
 
             pw.println("</tr>");
@@ -406,8 +450,8 @@ public class MetricWebConsolePlugin extends HttpServlet
 
             pw.printf("<tr class='%s ui-state-default'>%n", rowClass);
 
-            pw.printf("<td>%s</td>", name);
-            pw.printf("<td>%s</td>", g.getValue());
+            pw.printf(TEXT_CELL, htmlText(name));
+            pw.printf(TEXT_CELL, htmlText(String.valueOf(g.getValue())));
 
             pw.println("</tr>");
             rowClass = "odd".equals(rowClass) ? "even" : "odd";
@@ -422,22 +466,127 @@ public class MetricWebConsolePlugin extends HttpServlet
 
     MetricRegistry getConsolidatedRegistry() {
         MetricRegistry registry = new MetricRegistry();
-        for (Map.Entry<ServiceReference<MetricRegistry>, MetricRegistry> registryEntry : registries.entrySet()) {
-            String metricRegistryName = (String) registryEntry.getKey().getProperty(METRIC_REGISTRY_NAME);
-            for (Map.Entry<String, Metric> metricEntry :
-                    registryEntry.getValue().getMetrics().entrySet()) {
-                String metricName = metricEntry.getKey();
-                try {
-                    if (metricRegistryName != null) {
-                        metricName = metricRegistryName + ":" + metricName;
-                    }
-                    registry.register(metricName, metricEntry.getValue());
-                } catch (IllegalArgumentException ex) {
-                    log.warn("Duplicate Metric name found {}", metricName, ex);
-                }
+        collectReportingSources(orderedSources.get(), registry);
+        Set<String> projectedNames = Set.copyOf(registry.getNames());
+        registries.forEach((reference, nativeRegistry) -> {
+            Object name = reference.getProperty(METRIC_REGISTRY_NAME);
+            String prefix = name instanceof String logicalName ? logicalName + ":" : "";
+            mergeMetrics(registry, nativeRegistry, prefix, projectedNames);
+        });
+        return registry;
+    }
+
+    private void mergeMetrics(
+            MetricRegistry registry, MetricRegistry source, String prefix, Set<String> projectedNames) {
+        source.getMetrics().forEach((name, metric) -> {
+            String qualifiedName = prefix + name;
+            if (projectedNames.contains(qualifiedName)) {
+                return;
+            }
+            try {
+                registry.register(qualifiedName, metric);
+            } catch (IllegalArgumentException ex) {
+                log.warn("Duplicate metric name found {}", qualifiedName, ex);
+            }
+        });
+    }
+
+    /** Publishes one immutable, ranked view per tracker update. */
+    private void updateReportingSources(ServiceReference<MetricSource> reference, MetricSource source) {
+        orderedSources.updateAndGet(previous -> {
+            var ordered = new ArrayList<>(previous);
+            ordered.removeIf(entry -> entry.getKey().equals(reference));
+            if (source != null) {
+                ordered.add(Map.entry(reference, source));
+            }
+            ordered.sort(Map.Entry.comparingByKey(MetricSource::comparePreference));
+            return List.copyOf(ordered);
+        });
+    }
+
+    /** Keeps unnamed native registries unprefixed instead of collecting their projections again. */
+    private Set<Long> unnamedNativeIds() {
+        Set<Long> ids = new HashSet<>();
+        for (var reference : registries.keySet()) {
+            if ((!(reference.getProperty(METRIC_REGISTRY_NAME) instanceof String name) || name.isBlank())
+                    && reference.getProperty(Constants.SERVICE_ID) instanceof Long id) {
+                ids.add(id);
             }
         }
-        return registry;
+        return ids;
+    }
+
+    private void collectReportingSources(
+            List<Map.Entry<ServiceReference<MetricSource>, MetricSource>> sources, MetricRegistry registry) {
+        if (sources.isEmpty()) {
+            return;
+        }
+        Set<Long> unnamedNative = unnamedNativeIds();
+        Set<String> names = new HashSet<>();
+        for (var entry : sources) {
+            var reference = entry.getKey();
+            if (unnamedNative.contains(reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID))) {
+                continue;
+            }
+            if (!(reference.getProperty(MetricSource.NAME) instanceof String name) || name.isBlank()) {
+                log.warn("Ignoring metric source without a logical name: {}", reference);
+            } else if (names.contains(name)) {
+                log.debug("Ignoring lower-ranked metric source named {}", name);
+            } else if (collectSource(registry, name, reference, entry.getValue())) {
+                names.add(name);
+            }
+        }
+    }
+
+    /** Buffers a source so a failed collection cannot publish partial results. */
+    private boolean collectSource(
+            MetricRegistry registry, String name, ServiceReference<MetricSource> reference, MetricSource source) {
+        MetricRegistry staged = new MetricRegistry();
+        try {
+            source.collect(
+                    new ReportingRegistry(name, staged, (metric, gauge) -> gaugeReads.read(reference, metric, gauge)));
+        } catch (RuntimeException | LinkageError e) {
+            log.warn("Unable to collect metric source {}", name, e);
+            return false;
+        }
+        mergeMetrics(registry, staged, "", Set.of());
+        return true;
+    }
+
+    private static void printFractionalHistograms(PrintWriter writer, SortedMap<String, Histogram> histograms) {
+        boolean header = false;
+        for (var entry : histograms.entrySet()) {
+            Histogram histogram = entry.getValue();
+            if (!ReportingRegistry.hasFractionalExtrema(histogram)) {
+                continue;
+            }
+            if (!header) {
+                writer.println("-- Histograms ------------------------------------------------------------------");
+                header = true;
+            }
+            Snapshot snapshot = histogram.getSnapshot();
+            writer.printf(
+                    "%s%n             count = %d%n               min = %s%n               max = %s%n",
+                    entry.getKey(),
+                    histogram.getCount(),
+                    ReportingRegistry.minimum(snapshot),
+                    ReportingRegistry.maximum(snapshot));
+            writer.printf(
+                    "              mean = %2.2f%n            stddev = %2.2f%n            median = %2.2f%n",
+                    snapshot.getMean(), snapshot.getStdDev(), snapshot.getMedian());
+            writer.printf(
+                    "              75%% <= %2.2f%n              95%% <= %2.2f%n              98%% <= %2.2f%n"
+                            + "              99%% <= %2.2f%n            99.9%% <= %2.2f%n",
+                    snapshot.get75thPercentile(),
+                    snapshot.get95thPercentile(),
+                    snapshot.get98thPercentile(),
+                    snapshot.get99thPercentile(),
+                    snapshot.get999thPercentile());
+        }
+    }
+
+    private static String htmlText(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
     }
 
     private static String calculateRateUnit(TimeUnit unit) {
