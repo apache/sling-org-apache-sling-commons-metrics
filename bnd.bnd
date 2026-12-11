@@ -1,5 +1,9 @@
 Bundle-DocURL: https://sling.apache.org/documentation/bundles/metrics.html
 
+Export-Package: \
+  org.apache.sling.commons.metrics,\
+  org.apache.sling.commons.metrics.reporting;version=1.0.0
+
 DynamicImport-Package:\
   jakarta.servlet,\
   jakarta.servlet.http,\
@@ -7,8 +11,9 @@ DynamicImport-Package:\
   org.apache.felix.inventory
 
 Import-Package:\
-  jakarta.servlet;resolution:=optional,\
-  jakarta.servlet.http;resolution:=optional,\
+  jakarta.servlet;version="[5,7)";resolution:=optional,\
+  jakarta.servlet.http;version="[5,7)";resolution:=optional,\
+  org.slf4j;version="[1.7,3)",\
   org.apache.commons.io.output;resolution:=optional,\
   org.apache.felix.inventory;resolution:=optional,\
   *
