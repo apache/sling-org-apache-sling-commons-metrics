@@ -36,8 +36,11 @@ import org.osgi.framework.ServiceReference;
 @ConsumerType
 public interface MetricSource {
 
+    /** Logical registry name shared across reporting backends. */
     String NAME = "name";
+    /** Optional priority compared before OSGi service ranking. */
     String PRIORITY = "metric.source.priority";
+    /** ID of the native service represented by an adapter. */
     String ORIGINAL_SERVICE_ID = "metric.source.original.service.id";
 
     /**
@@ -57,17 +60,17 @@ public interface MetricSource {
             return rank;
         }
         int id = Long.compare(originalId(first), originalId(second));
-        return id != 0 ? id : second.compareTo(first);
+        return id == 0 ? second.compareTo(first) : id;
     }
 
     private static int integerProperty(ServiceReference<MetricSource> reference, String key) {
         Object value = reference.getProperty(key);
-        return value instanceof Integer ? (Integer) value : 0;
+        return value instanceof Integer number ? number : 0;
     }
 
     private static long originalId(ServiceReference<MetricSource> reference) {
         Object value = reference.getProperty(ORIGINAL_SERVICE_ID);
-        return value instanceof Long ? (Long) value : (Long) reference.getProperty(Constants.SERVICE_ID);
+        return value instanceof Long id ? id : (Long) reference.getProperty(Constants.SERVICE_ID);
     }
 
     /**
@@ -197,13 +200,17 @@ public interface MetricSource {
         private final double sum;
         private final TimeUnit unit;
 
-        /** Copies cumulative buckets and captures the total of all observations. */
+        /**
+         * Captures buckets in the distribution's own unit.
+         * @param values ordered cumulative buckets; copied on construction
+         * @param sum total of all observations
+         */
         public Buckets(List<Bucket> values, double sum) {
             this(values, sum, null);
         }
 
         /**
-         * Captures buckets in a duration unit different from the snapshot's unit.
+         * Captures buckets with an optional duration unit override.
          * @param values ordered cumulative buckets
          * @param sum total of all observed durations
          * @param unit the unit of the bucket bounds and sum, or null to use the snapshot's unit
@@ -219,7 +226,7 @@ public interface MetricSource {
             return values;
         }
 
-        /** @return sum of all observations in the distribution's measurement unit */
+        /** @return sum of all observations in the same unit as the bucket bounds */
         public double sum() {
             return sum;
         }

@@ -69,11 +69,14 @@ final class ReportingRegistry implements MetricSource.Sink {
     @Override
     public void meter(String name, String type, long count, Optional<Rates> rates) {
         if (rates.isEmpty()) {
-            LOG.debug("No rates for {}", prefix + name);
+            LOG.debug("No rates for {}{}", prefix, name);
             return;
         }
-        Rates reading = rates.get();
-        output.register(prefix + name, new Meter() {
+        output.register(prefix + name, capturedMeter(count, rates.get()));
+    }
+
+    private static Meter capturedMeter(long count, Rates reading) {
+        return new Meter() {
             @Override
             public long getCount() {
                 return count;
@@ -98,7 +101,7 @@ final class ReportingRegistry implements MetricSource.Sink {
             public double getFifteenMinuteRate() {
                 return reading.fifteenMinutes();
             }
-        });
+        };
     }
 
     /** Captures supported snapshot statistics in the instrument's original unit. */
@@ -114,36 +117,36 @@ final class ReportingRegistry implements MetricSource.Sink {
     @Override
     public void timer(
             String name, String type, long count, Optional<Rates> rates, Distribution distribution, TimeUnit unit) {
-        Snapshot snapshot = snapshot(name, distribution, unit.toNanos(1));
+        Snapshot snapshot = snapshot(name, distribution, (double) unit.toNanos(1));
         if (snapshot == null || rates.isEmpty()) {
-            LOG.debug("Incomplete timer statistics for {}", prefix + name);
+            LOG.debug("Incomplete timer statistics for {}{}", prefix, name);
             return;
         }
-        Rates reading = rates.get();
+        Meter meter = capturedMeter(count, rates.get());
         output.register(prefix + name, new Timer() {
             @Override
             public long getCount() {
-                return count;
+                return meter.getCount();
             }
 
             @Override
             public double getMeanRate() {
-                return reading.mean();
+                return meter.getMeanRate();
             }
 
             @Override
             public double getOneMinuteRate() {
-                return reading.oneMinute();
+                return meter.getOneMinuteRate();
             }
 
             @Override
             public double getFiveMinuteRate() {
-                return reading.fiveMinutes();
+                return meter.getFiveMinuteRate();
             }
 
             @Override
             public double getFifteenMinuteRate() {
-                return reading.fifteenMinutes();
+                return meter.getFifteenMinuteRate();
             }
 
             @Override
@@ -158,7 +161,7 @@ final class ReportingRegistry implements MetricSource.Sink {
         for (int i = 0; i < values.length; i++) {
             OptionalDouble reading = distribution.quantile(ReportingSnapshot.FRACTIONS[i]);
             if (reading.isEmpty()) {
-                LOG.debug("No snapshot percentiles for {}", prefix + name);
+                LOG.debug("No snapshot percentiles for {}{}", prefix, name);
                 return null;
             }
             values[i] = reading.getAsDouble() * factor;
@@ -168,7 +171,7 @@ final class ReportingRegistry implements MetricSource.Sink {
         OptionalDouble mean = distribution.mean();
         OptionalDouble deviation = distribution.standardDeviation();
         if (min == null || max == null || mean.isEmpty() || deviation.isEmpty()) {
-            LOG.debug("Incomplete snapshot for {}", prefix + name);
+            LOG.debug("Incomplete snapshot for {}{}", prefix, name);
             return null;
         }
         return new ReportingSnapshot(values, min, max, mean.getAsDouble() * factor, deviation.getAsDouble() * factor);
@@ -185,14 +188,17 @@ final class ReportingRegistry implements MetricSource.Sink {
         return reading.isEmpty() ? null : Double.valueOf(reading.getAsDouble() * factor);
     }
 
+    /** Retains the captured precision instead of narrowing to a Dropwizard long. */
     static Number minimum(Snapshot snapshot) {
         return snapshot instanceof ReportingSnapshot reporting ? reporting.min : Long.valueOf(snapshot.getMin());
     }
 
+    /** Retains the captured precision instead of narrowing to a Dropwizard long. */
     static Number maximum(Snapshot snapshot) {
         return snapshot instanceof ReportingSnapshot reporting ? reporting.max : Long.valueOf(snapshot.getMax());
     }
 
+    /** Identifies histograms that the native text reporter would round. */
     static boolean hasFractionalExtrema(Histogram histogram) {
         return histogram instanceof ReportingHistogram captured
                 && (minimum(captured.snapshot) instanceof Double || maximum(captured.snapshot) instanceof Double);
@@ -219,6 +225,7 @@ final class ReportingRegistry implements MetricSource.Sink {
         }
     }
 
+    /** Holds only the statistics a reporting source can supply. */
     private static final class ReportingSnapshot extends Snapshot {
         private static final double[] FRACTIONS = {0.5, 0.75, 0.95, 0.98, 0.99, 0.999};
         private final double[] values;

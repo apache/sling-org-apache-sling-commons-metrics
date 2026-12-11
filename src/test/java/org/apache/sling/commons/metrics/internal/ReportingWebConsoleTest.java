@@ -20,12 +20,15 @@ package org.apache.sling.commons.metrics.internal;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.ArrayList;
 import java.util.Hashtable;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -55,6 +58,9 @@ public class ReportingWebConsoleTest {
     @Test
     public void reportsMixedSourcesAndRemovesOnlyTheUnregisteredSource() {
         register("sling", 3, 10);
+        MetricRegistry nativeSling = new MetricRegistry();
+        nativeSling.counter("nativeOnly").inc();
+        context.registerService(MetricRegistry.class, nativeSling, new Hashtable<>(Map.of("name", "sling")));
         register("oak", 3, 20);
         ServiceRegistration<MetricSource> oak = register("oak", 4, 30);
         ServiceRegistration<MetricSource> other = register("other", 4, 40);
@@ -65,6 +71,7 @@ public class ReportingWebConsoleTest {
         Assert.assertTrue(print(Format.TEXT).contains("other:count"));
         Assert.assertEquals(
                 3, ((Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("counters")).size());
+        Assert.assertFalse(print(Format.TEXT).contains("sling:nativeOnly"));
 
         other.unregister();
         Assert.assertFalse(print(Format.JSON).contains("other:count"));
@@ -125,6 +132,43 @@ public class ReportingWebConsoleTest {
     }
 
     @Test
+    public void reordersSourcesAfterPriorityAndRankingChanges() {
+        ServiceRegistration<MetricSource> first = register("shared", 4, 10);
+        ServiceRegistration<MetricSource> second = register("shared", 4, 20);
+        Assert.assertEquals(10, count("shared:count"));
+
+        second.setProperties(new Hashtable<>(Map.of(
+                MetricSource.NAME, "shared", Constants.SERVICE_RANKING, 5, MetricSource.ORIGINAL_SERVICE_ID, 100L)));
+        Assert.assertEquals(20, count("shared:count"));
+
+        first.setProperties(new Hashtable<>(
+                Map.of(MetricSource.NAME, "shared", MetricSource.PRIORITY, 1, MetricSource.ORIGINAL_SERVICE_ID, 100L)));
+        Assert.assertEquals(10, count("shared:count"));
+
+        second.setProperties(new Hashtable<>(
+                Map.of(MetricSource.NAME, "shared", MetricSource.PRIORITY, 1, MetricSource.ORIGINAL_SERVICE_ID, 100L)));
+        Assert.assertEquals(10, count("shared:count"));
+
+        second.setProperties(new Hashtable<>(
+                Map.of(MetricSource.NAME, "shared", MetricSource.PRIORITY, 1, MetricSource.ORIGINAL_SERVICE_ID, 99L)));
+        Assert.assertEquals(20, count("shared:count"));
+    }
+
+    @Test
+    public void ignoresInvalidNamesAndKeepsFirstMetricOnQualifiedNameCollision() {
+        register("  ", 0, 9);
+        context.registerService(MetricSource.class, sink -> Assert.fail("Unnamed source was collected"), null);
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.counter("nested:count", "Counter", 16),
+                new Hashtable<>(Map.of(MetricSource.NAME, "test", Constants.SERVICE_RANKING, 1)));
+        register("test:nested", 0, 27);
+
+        Assert.assertEquals(16, count("test:nested:count"));
+        Assert.assertEquals(1, plugin.getConsolidatedRegistry().getCounters().size());
+    }
+
+    @Test
     public void preservesSnapshotPrecisionAndTimerUnitsWithoutRereadingStatistics() {
         long exact = (1L << 53) + 1;
         AtomicInteger quantileReads = new AtomicInteger();
@@ -140,7 +184,8 @@ public class ReportingWebConsoleTest {
                             "integral",
                             "Histogram",
                             1,
-                            new TestDistribution(exact, exact, OptionalLong.of(exact), quantileReads));
+                            new TestDistribution(
+                                    (double) exact, (double) exact, OptionalLong.of(exact), quantileReads));
                     sink.timer(
                             "timer",
                             "Timer",
@@ -167,6 +212,134 @@ public class ReportingWebConsoleTest {
         Assert.assertTrue(text.contains("min = 0.25"));
         Assert.assertTrue(text.contains("max = 0.75"));
         Assert.assertTrue(text.contains(Long.toString(exact)));
+    }
+
+    @Test
+    public void reportsRatesAndOmitsInstrumentsWithIncompleteStatistics() {
+        var readings = new MetricSource.Rates(1, 2, 3, 4);
+        var distribution = new TestDistribution(1, 2, OptionalLong.of(1), new AtomicInteger());
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    if (sink.needsRates()) {
+                        sink.meter("events", "Meter", 5, Optional.of(readings));
+                    }
+                    sink.meter("missingRates", "Meter", 6, Optional.empty());
+                    sink.histogram("missingQuantile", "Histogram", 7, new MissingStatistic("quantile"));
+                    sink.histogram("missingMin", "Histogram", 7, new MissingStatistic("min"));
+                    sink.histogram("missingMax", "Histogram", 7, new MissingStatistic("max"));
+                    sink.histogram("missingMean", "Histogram", 7, new MissingStatistic("mean"));
+                    sink.histogram("missingDeviation", "Histogram", 7, new MissingStatistic("deviation"));
+                    sink.timer("missingTimerRates", "Timer", 8, Optional.empty(), distribution, TimeUnit.MILLISECONDS);
+                    sink.timer(
+                            "missingTimerSnapshot",
+                            "Timer",
+                            8,
+                            Optional.of(readings),
+                            new MissingStatistic("quantile"),
+                            TimeUnit.MILLISECONDS);
+                    sink.timer("timed", "Timer", 9, Optional.of(readings), distribution, TimeUnit.MILLISECONDS);
+                },
+                new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+
+        var registry = plugin.getConsolidatedRegistry();
+        var meter = registry.getMeters().get("test:events");
+        Assert.assertEquals(1, registry.getMeters().size());
+        Assert.assertEquals(5, meter.getCount());
+        Assert.assertEquals(1, meter.getMeanRate(), 0);
+        Assert.assertEquals(2, meter.getOneMinuteRate(), 0);
+        Assert.assertEquals(3, meter.getFiveMinuteRate(), 0);
+        Assert.assertEquals(4, meter.getFifteenMinuteRate(), 0);
+        Assert.assertTrue(registry.getHistograms().isEmpty());
+        Assert.assertEquals(1, registry.getTimers().size());
+        Assert.assertEquals(
+                1_000_000, registry.getTimers().get("test:timed").getSnapshot().getMin());
+    }
+
+    @Test
+    public void capturesRawBucketsIndependentlyOfTheSourceList() {
+        MetricSource.Bucket first = new MetricSource.Bucket(0.25, 4);
+        List<MetricSource.Bucket> source = new ArrayList<>(List.of(first));
+        MetricSource.Buckets histogram = new MetricSource.Buckets(source, 0.75);
+        MetricSource.Buckets timer = new MetricSource.Buckets(source, 0.75, TimeUnit.SECONDS);
+        source.add(new MetricSource.Bucket(Double.POSITIVE_INFINITY, 8));
+
+        Assert.assertEquals(List.of(first), histogram.values());
+        Assert.assertTrue(histogram.unit().isEmpty());
+        Assert.assertEquals(Optional.of(TimeUnit.SECONDS), timer.unit());
+        Assert.assertEquals(0.75, timer.sum(), 0);
+        Assert.assertEquals(0.25, timer.values().get(0).upperBound(), 0);
+        Assert.assertEquals(4, timer.values().get(0).count());
+        Assert.assertThrows(
+                UnsupportedOperationException.class, () -> timer.values().clear());
+    }
+
+    @Test
+    public void failedGaugeDoesNotHideHealthyReadings() {
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    sink.gauge("failing", "Gauge", () -> {
+                        throw new IllegalStateException("test gauge failed");
+                    });
+                    sink.gauge("ready", "Gauge", () -> 9);
+                },
+                new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+        var gauges = plugin.getConsolidatedRegistry().getGauges();
+        Assert.assertNull(gauges.get("test:failing").getValue());
+        Assert.assertEquals(9, gauges.get("test:ready").getValue());
+    }
+
+    @Test
+    public void doesNotQueueGaugeReadsWhenAllWorkersAreBlocked() throws InterruptedException {
+        CountDownLatch started = new CountDownLatch(4);
+        Semaphore release = new Semaphore(0);
+        AtomicInteger rejectedReads = new AtomicInteger();
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    for (int i = 0; i < 4; i++) {
+                        sink.gauge("blocked-" + i, "Gauge", () -> {
+                            started.countDown();
+                            release.acquireUninterruptibly();
+                            return 1;
+                        });
+                    }
+                    sink.gauge("overflow", "Gauge", rejectedReads::incrementAndGet);
+                },
+                new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+        try {
+            var gauges = plugin.getConsolidatedRegistry().getGauges();
+            for (int i = 0; i < 4; i++) {
+                Assert.assertNull(gauges.get("test:blocked-" + i).getValue());
+            }
+            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+            Assert.assertNull(gauges.get("test:overflow").getValue());
+            Assert.assertEquals(0, rejectedReads.get());
+        } finally {
+            release.release(4);
+        }
+    }
+
+    @Test
+    public void preservesInterruptionWhileWaitingForGauge() {
+        CountDownLatch release = new CountDownLatch(1);
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.gauge("waiting", "Gauge", () -> {
+                    release.await();
+                    return 1;
+                }),
+                new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+        var gauge = plugin.getConsolidatedRegistry().getGauges().get("test:waiting");
+        Thread.currentThread().interrupt();
+        try {
+            Assert.assertNull(gauge.getValue());
+            Assert.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            release.countDown();
+        }
     }
 
     @Test
@@ -244,6 +417,10 @@ public class ReportingWebConsoleTest {
                 new Hashtable<>(Map.of(MetricSource.NAME, name, Constants.SERVICE_RANKING, ranking)));
     }
 
+    private long count(String name) {
+        return plugin.getConsolidatedRegistry().getCounters().get(name).getCount();
+    }
+
     private String print(Format format) {
         StringWriter writer = new StringWriter();
         plugin.print(new PrintWriter(writer), format, false);
@@ -286,6 +463,37 @@ public class ReportingWebConsoleTest {
         @Override
         public OptionalDouble standardDeviation() {
             return OptionalDouble.of(0);
+        }
+    }
+
+    private record MissingStatistic(String missing) implements MetricSource.Distribution {
+        private OptionalDouble value(String statistic) {
+            return missing.equals(statistic) ? OptionalDouble.empty() : OptionalDouble.of(1);
+        }
+
+        @Override
+        public OptionalDouble quantile(double fraction) {
+            return value("quantile");
+        }
+
+        @Override
+        public OptionalDouble min() {
+            return value("min");
+        }
+
+        @Override
+        public OptionalDouble max() {
+            return value("max");
+        }
+
+        @Override
+        public OptionalDouble mean() {
+            return value("mean");
+        }
+
+        @Override
+        public OptionalDouble standardDeviation() {
+            return value("deviation");
         }
     }
 }
