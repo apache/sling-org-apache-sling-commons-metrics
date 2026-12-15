@@ -81,7 +81,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     private static final String TEXT_CELL = "<td>%s</td>";
     private static final Logger LOG = LoggerFactory.getLogger(MetricWebConsolePlugin.class);
     private final transient AtomicLong lastCollision = new AtomicLong();
-    private final transient GaugeReads gaugeReads = new GaugeReads();
+    private final transient GaugeReads gaugeReads;
 
     private final transient TimeUnit rateUnit = TimeUnit.SECONDS;
     private final transient TimeUnit durationUnit = TimeUnit.MILLISECONDS;
@@ -96,10 +96,15 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
      */
     @Activate
     public MetricWebConsolePlugin(@Reference MetricsView metrics) {
+        this(metrics, new GaugeReads());
+    }
+
+    MetricWebConsolePlugin(MetricsView metrics, GaugeReads gaugeReads) {
         if (metrics == null) {
             throw new IllegalArgumentException("Metrics view must not be null");
         }
         this.metrics = metrics;
+        this.gaugeReads = gaugeReads;
         this.timeUnit = new MetricTimeUnits(rateUnit, durationUnit, specificRateUnits, specificDurationUnits);
     }
 

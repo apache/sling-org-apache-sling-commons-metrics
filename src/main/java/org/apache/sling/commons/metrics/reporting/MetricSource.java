@@ -43,7 +43,10 @@ public interface MetricSource {
     String NAME = "name";
     /** Optional {@link Integer} priority compared before OSGi service ranking. */
     String PRIORITY = "metric.source.priority";
-    /** {@link Long} OSGi service ID of the native registry represented by an adapter. */
+    /**
+     * {@link Long} OSGi service ID of the native registry represented by an adapter.
+     * When the view also tracks that registry for the reader, the native name takes precedence.
+     */
     String ORIGINAL_SERVICE_ID = "metric.source.original.service.id";
 
     /**

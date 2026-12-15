@@ -67,7 +67,7 @@ public class ReportingWebConsoleTest {
     public void setUp() {
         context = MockOsgi.newBundleContext();
         view = new AggregatedMetricsView(context);
-        plugin = new MetricWebConsolePlugin(view);
+        plugin = new MetricWebConsolePlugin(view, new GaugeReads(5000));
     }
 
     @After
@@ -411,18 +411,25 @@ public class ReportingWebConsoleTest {
         };
         MetricRegistry registry = new MetricRegistry();
         registry.register("depth", gauge);
+        registry.counter("count").inc(7);
         ServiceRegistration<MetricRegistry> nativeService =
                 context.registerService(MetricRegistry.class, registry, new Hashtable<>(Map.of("name", "sling")));
         context.registerService(
                 MetricSource.class,
-                sink -> sink.gauge("depth", "Gauge", gauge::getValue),
+                sink -> {
+                    sink.gauge("depth", "Gauge", gauge::getValue);
+                    sink.counter("count", "Counter", 9);
+                },
                 new Hashtable<>(Map.of(
                         MetricSource.NAME,
-                        "sling",
+                        "adapterAlias",
                         MetricSource.ORIGINAL_SERVICE_ID,
                         nativeService.getReference().getProperty(Constants.SERVICE_ID))));
 
-        Assert.assertFalse(print(Format.TEXT).contains("sling:depth"));
+        var rendered = plugin.getConsolidatedRegistry();
+        Assert.assertTrue(rendered.getGauges().isEmpty());
+        Assert.assertEquals(1, rendered.getCounters().size());
+        Assert.assertEquals(9, rendered.getCounters().get("sling:count").getCount());
         Assert.assertEquals(1, reads.get());
     }
 
@@ -504,6 +511,7 @@ public class ReportingWebConsoleTest {
 
     @Test
     public void doesNotQueueGaugeReadsWhenAllWorkersAreBlocked() throws InterruptedException {
+        useProductionGaugeDeadline();
         CountDownLatch started = new CountDownLatch(4);
         Semaphore release = new Semaphore(0);
         AtomicInteger rejectedReads = new AtomicInteger();
@@ -595,6 +603,7 @@ public class ReportingWebConsoleTest {
 
     @Test
     public void interruptsTimedOutGaugeAndStillReadsOtherGauges() throws InterruptedException {
+        useProductionGaugeDeadline();
         CountDownLatch interrupted = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         context.registerService(
@@ -624,6 +633,7 @@ public class ReportingWebConsoleTest {
 
     @Test
     public void doesNotRetryGaugeWhileItsPreviousReadIgnoresCancellation() throws InterruptedException {
+        useProductionGaugeDeadline();
         CountDownLatch interrupted = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger reads = new AtomicInteger();
@@ -654,6 +664,11 @@ public class ReportingWebConsoleTest {
         } finally {
             release.countDown();
         }
+    }
+
+    private void useProductionGaugeDeadline() {
+        plugin.deactivate();
+        plugin = new MetricWebConsolePlugin(view);
     }
 
     @Test

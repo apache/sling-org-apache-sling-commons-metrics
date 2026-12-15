@@ -95,21 +95,18 @@ public final class AggregatedMetricsView implements MetricsView {
         }
         List<Map.Entry<ServiceReference<MetricRegistry>, MetricRegistry>> nativeRegistries =
                 reader.includesNativeRegistries() ? registries.snapshot.get() : List.of();
-        Set<Long> unnamed = new HashSet<>();
+        Map<Long, String> nativeNamesById = new HashMap<>();
         nativeRegistries.forEach(entry -> {
             var reference = entry.getKey();
-            if (registryName(reference).isEmpty()) {
-                unnamed.add(serviceId(reference));
-            }
+            nativeNamesById.put(serviceId(reference), registryName(reference));
         });
 
         Map<RegistryKey, Set<String>> accepted = new HashMap<>();
         for (var entry : sources.snapshot.get()) {
             ServiceReference<MetricSource> reference = entry.getKey();
-            String name = registryName(reference);
-            if (unnamed.contains(reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID))) {
-                name = "";
-            } else if (name.isEmpty()) {
+            String originalName = nativeNamesById.get(reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID));
+            String name = originalName != null ? originalName : registryName(reference);
+            if (originalName == null && name.isEmpty()) {
                 LOG.debug("Ignoring metric source without a logical name: {}", reference);
                 continue;
             }
