@@ -23,8 +23,10 @@ import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +48,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.io.output.WriterOutputStream;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.inventory.InventoryPrinter;
+import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.apache.sling.commons.metrics.reporting.MetricsView;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceReference;
@@ -416,6 +419,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     MetricRegistry getConsolidatedRegistry() {
         MetricRegistry registry = new MetricRegistry();
         Map<String, Metric> rendered = registry.getMetrics();
+        Set<RegistryGauge> projectedGauges = new HashSet<>();
         metrics.collect((source, reference, name, reading) -> {
             boolean nativeRegistry = reference.getProperty(Constants.OBJECTCLASS) instanceof String[] types
                     && Arrays.asList(types).contains(MetricRegistry.class.getName());
@@ -431,16 +435,24 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 warnCollision(qualified);
                 return false;
             }
-            reading.collect(new ReportingRegistry(
-                    prefix,
-                    registry,
-                    (metric, gauge) -> nativeRegistry
-                            ? () -> readNativeGauge(metric, gauge)
-                            : captureGauge(reference, metric, gauge)));
+            reading.collect(new ReportingRegistry(prefix, registry, (metric, gauge) -> {
+                if (nativeRegistry) {
+                    Object id = reference.getProperty(Constants.SERVICE_ID);
+                    return id instanceof Long serviceId && projectedGauges.contains(new RegistryGauge(serviceId, name))
+                            ? null
+                            : () -> readNativeGauge(metric, gauge);
+                }
+                if (reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID) instanceof Long originalId) {
+                    projectedGauges.add(new RegistryGauge(originalId, name));
+                }
+                return captureGauge(reference, metric, gauge);
+            }));
             return rendered.containsKey(qualified);
         });
         return registry;
     }
+
+    private record RegistryGauge(long serviceId, String name) {}
 
     private Gauge<?> captureGauge(ServiceReference<?> reference, String name, Callable<?> gauge) {
         Object value = gaugeReads.read(reference, name, gauge);

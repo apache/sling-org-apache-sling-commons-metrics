@@ -398,6 +398,30 @@ public class ReportingWebConsoleTest {
     }
 
     @Test
+    public void doesNotReadFailedProjectionAgainThroughItsOriginalRegistry() {
+        AtomicInteger reads = new AtomicInteger();
+        Gauge<Integer> gauge = () -> {
+            reads.incrementAndGet();
+            throw new IllegalStateException("test gauge failed");
+        };
+        MetricRegistry registry = new MetricRegistry();
+        registry.register("depth", gauge);
+        ServiceRegistration<MetricRegistry> nativeService =
+                context.registerService(MetricRegistry.class, registry, new Hashtable<>(Map.of("name", "sling")));
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.gauge("depth", "Gauge", gauge::getValue),
+                new Hashtable<>(Map.of(
+                        MetricSource.NAME,
+                        "sling",
+                        MetricSource.ORIGINAL_SERVICE_ID,
+                        nativeService.getReference().getProperty(Constants.SERVICE_ID))));
+
+        Assert.assertFalse(print(Format.TEXT).contains("sling:depth"));
+        Assert.assertEquals(1, reads.get());
+    }
+
+    @Test
     public void doesNotReadShadowedNativeSnapshots() {
         AtomicInteger snapshots = new AtomicInteger();
         MetricRegistry nativeRegistry = new MetricRegistry();
