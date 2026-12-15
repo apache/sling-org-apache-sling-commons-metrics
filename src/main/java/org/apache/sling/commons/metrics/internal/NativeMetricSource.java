@@ -36,15 +36,15 @@ import com.codahale.metrics.Timer;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
 
 /** Projects the Metrics 3 registry in this bundle's class space. */
-final class NativeMetricSource {
-    private NativeMetricSource() {}
-
+record NativeMetricSource(String name, Metric metric, boolean needsRates) implements MetricSource {
     static void offer(MetricRegistry registry, boolean needsRates, BiConsumer<String, MetricSource> accept) {
         registry.getMetrics()
-                .forEach((name, metric) -> accept.accept(name, sink -> emit(sink, name, metric, needsRates)));
+                .forEach((name, metric) -> accept.accept(name, new NativeMetricSource(name, metric, needsRates)));
     }
 
-    private static void emit(MetricSource.Sink sink, String name, Metric metric, boolean needsRates) {
+    /** {@inheritDoc} */
+    @Override
+    public void collect(MetricSource.Sink sink) {
         String type = metric.getClass().getName();
         if (metric instanceof Gauge<?> gauge) {
             sink.gauge(name, type, gauge::getValue);

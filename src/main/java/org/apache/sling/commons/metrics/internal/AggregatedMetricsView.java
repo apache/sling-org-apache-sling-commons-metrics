@@ -48,10 +48,9 @@ import org.slf4j.LoggerFactory;
 @Component(service = MetricsView.class)
 public final class AggregatedMetricsView implements MetricsView {
     private static final Logger LOG = LoggerFactory.getLogger(AggregatedMetricsView.class);
-    private static final int MAX_COLLISION_WARNINGS = 256;
     private final RankedServices<MetricRegistry> registries;
     private final RankedServices<MetricSource> sources;
-    private final Map<String, Long> collisionWarnings = new LinkedHashMap<>();
+    private final CollisionWarnings collisionWarnings = new CollisionWarnings();
 
     /**
      * Tracks native registries and adapter services in the reporting bundle's class space.
@@ -130,22 +129,11 @@ public final class AggregatedMetricsView implements MetricsView {
     }
 
     private void warnCollision(String qualified) {
-        long now = System.nanoTime();
-        synchronized (collisionWarnings) {
-            Long previous = collisionWarnings.get(qualified);
-            if (previous != null && now - previous < TimeUnit.MINUTES.toNanos(1)) {
-                return;
-            }
-            if (previous == null && collisionWarnings.size() >= MAX_COLLISION_WARNINGS) {
-                collisionWarnings.values().removeIf(timestamp -> now - timestamp >= TimeUnit.MINUTES.toNanos(1));
-                if (collisionWarnings.size() >= MAX_COLLISION_WARNINGS) {
-                    LOG.debug("Duplicate Metric name found {}", qualified);
-                    return;
-                }
-            }
-            collisionWarnings.put(qualified, now);
+        if (collisionWarnings.shouldWarn(qualified, System.nanoTime())) {
+            LOG.warn("Duplicate Metric name found {}", qualified);
+        } else {
+            LOG.debug("Duplicate Metric name found {}", qualified);
         }
-        LOG.warn("Duplicate Metric name found {}", qualified);
     }
 
     private static void offer(

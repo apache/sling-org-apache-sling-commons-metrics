@@ -29,8 +29,10 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import com.codahale.metrics.Gauge;
 import org.osgi.framework.ServiceReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,8 +43,9 @@ final class GaugeReads implements AutoCloseable {
 
     private final AtomicLong lastTimeout = new AtomicLong();
     private final AtomicLong lastSaturation = new AtomicLong();
-    private final ConcurrentMap<GaugeKey, FutureTask<Object>> active = new ConcurrentHashMap<>();
+    private final ConcurrentMap<GaugeKey, Reading> active = new ConcurrentHashMap<>();
     private final long waitMillis;
+    private final Runnable onJoin;
     private final ThreadPoolExecutor executor =
             new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
                 Thread thread = new Thread(task, "sling-metrics-console-gauge");
@@ -56,51 +59,57 @@ final class GaugeReads implements AutoCloseable {
     }
 
     GaugeReads(long waitMillis) {
-        this.waitMillis = waitMillis;
+        this(waitMillis, () -> {});
     }
 
-    /** Returns null if this gauge cannot provide a reading within the caller's wait. */
-    Object read(ServiceReference<?> source, String name, Callable<?> gauge) {
+    GaugeReads(long waitMillis, Runnable onJoin) {
+        this.waitMillis = waitMillis;
+        this.onJoin = onJoin;
+    }
+
+    /** Captures the result, including a successful null, or returns no gauge if the read failed. */
+    Gauge<?> read(ServiceReference<?> source, String name, Callable<?> gauge) {
         GaugeKey key = new GaugeKey(source, name);
-        FutureTask<Object> candidate = new FutureTask<>(gauge::call) {
-            @Override
-            public void run() {
-                try {
-                    super.run();
-                } finally {
-                    // Cancellation can finish the future before the provider stops.
-                    active.remove(key, this);
-                }
+        Reading candidate = new Reading(key, gauge);
+        Reading value = active.compute(key, (unused, existing) -> {
+            if (existing == null) {
+                return candidate;
             }
-        };
-        FutureTask<Object> existing = active.putIfAbsent(key, candidate);
-        FutureTask<Object> value = existing == null ? candidate : existing;
-        if (existing == null && !submit(key, candidate)) {
+            existing.waiters++;
+            return existing;
+        });
+        boolean owner = value == candidate;
+        if (owner && !submit(key, candidate)) {
             return null;
         }
         try {
-            return value.get(waitMillis, TimeUnit.MILLISECONDS);
+            if (!owner) {
+                onJoin.run();
+            }
+            Object result = value.get(waitMillis, TimeUnit.MILLISECONDS);
+            return () -> result;
         } catch (TimeoutException e) {
-            if (existing == null) {
-                value.cancel(true);
-                warn(lastTimeout, "Timed out reading metrics console gauge {}", name);
-            }
+            warn(lastTimeout, "Timed out reading metrics console gauge {}", name);
         } catch (InterruptedException e) {
-            if (existing == null) {
-                value.cancel(true);
-            }
             Thread.currentThread().interrupt();
         } catch (CancellationException e) {
             return null;
         } catch (ExecutionException e) {
-            if (existing == null) {
+            if (value.failureLogged.compareAndSet(false, true)) {
                 LOG.warn("Unable to read metrics console gauge {}", name, e.getCause());
             }
+        } finally {
+            active.computeIfPresent(key, (unused, current) -> {
+                if (current == value && --current.waiters == 0) {
+                    current.cancel(true);
+                }
+                return current;
+            });
         }
         return null;
     }
 
-    private boolean submit(GaugeKey key, FutureTask<Object> candidate) {
+    private boolean submit(GaugeKey key, Reading candidate) {
         boolean submitted = false;
         try {
             executor.execute(candidate);
@@ -113,6 +122,27 @@ final class GaugeReads implements AutoCloseable {
             if (!submitted) {
                 candidate.cancel(false);
                 active.remove(key, candidate);
+            }
+        }
+    }
+
+    private final class Reading extends FutureTask<Object> {
+        private final GaugeKey key;
+        private final AtomicBoolean failureLogged = new AtomicBoolean();
+        private int waiters = 1;
+
+        private Reading(GaugeKey key, Callable<?> gauge) {
+            super(gauge::call);
+            this.key = key;
+        }
+
+        @Override
+        public void run() {
+            try {
+                super.run();
+            } finally {
+                // Cancellation can finish the future before the provider stops.
+                active.remove(key, this);
             }
         }
     }

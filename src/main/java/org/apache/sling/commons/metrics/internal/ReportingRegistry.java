@@ -72,8 +72,8 @@ final class ReportingRegistry implements MetricSource.Sink {
     /** Preserves the observed rates rather than recomputing them at rendering time. */
     @Override
     public void meter(String name, String type, long count, Optional<Rates> rates) {
-        if (rates.isEmpty()) {
-            LOG.debug("No rates for {}{}", prefix, name);
+        if (rates.filter(ReportingRegistry::finiteRates).isEmpty()) {
+            LOG.debug("Missing or non-finite rates for {}{}", prefix, name);
             return;
         }
         output.register(prefix + name, capturedMeter(count, rates.get()));
@@ -122,7 +122,7 @@ final class ReportingRegistry implements MetricSource.Sink {
     public void timer(
             String name, String type, long count, Optional<Rates> rates, Distribution distribution, TimeUnit unit) {
         Snapshot snapshot = snapshot(name, distribution, (double) unit.toNanos(1));
-        if (snapshot == null || rates.isEmpty()) {
+        if (snapshot == null || rates.filter(ReportingRegistry::finiteRates).isEmpty()) {
             LOG.debug("Incomplete timer statistics for {}{}", prefix, name);
             return;
         }
@@ -160,25 +160,31 @@ final class ReportingRegistry implements MetricSource.Sink {
         });
     }
 
+    private static boolean finiteRates(Rates rates) {
+        return Double.isFinite(rates.mean())
+                && Double.isFinite(rates.oneMinute())
+                && Double.isFinite(rates.fiveMinutes())
+                && Double.isFinite(rates.fifteenMinutes());
+    }
+
     private Snapshot snapshot(String name, Distribution distribution, double factor) {
         double[] values = new double[ReportingSnapshot.FRACTIONS.length];
         for (int i = 0; i < values.length; i++) {
-            OptionalDouble reading = distribution.quantile(ReportingSnapshot.FRACTIONS[i]);
-            if (reading.isEmpty()) {
-                LOG.debug("No snapshot percentiles for {}{}", prefix, name);
+            values[i] = distribution.quantile(ReportingSnapshot.FRACTIONS[i]).orElse(Double.NaN) * factor;
+            if (!Double.isFinite(values[i])) {
+                LOG.debug("Missing or non-finite snapshot percentile for {}{}", prefix, name);
                 return null;
             }
-            values[i] = reading.getAsDouble() * factor;
         }
         Number min = extremum(distribution.integralMin(), distribution::min, factor);
         Number max = extremum(distribution.integralMax(), distribution::max, factor);
-        OptionalDouble mean = distribution.mean();
-        OptionalDouble deviation = distribution.standardDeviation();
-        if (min == null || max == null || mean.isEmpty() || deviation.isEmpty()) {
+        double mean = distribution.mean().orElse(Double.NaN) * factor;
+        double deviation = distribution.standardDeviation().orElse(Double.NaN) * factor;
+        if (min == null || max == null || !Double.isFinite(mean) || !Double.isFinite(deviation)) {
             LOG.debug("Incomplete snapshot for {}{}", prefix, name);
             return null;
         }
-        return new ReportingSnapshot(values, min, max, mean.getAsDouble() * factor, deviation.getAsDouble() * factor);
+        return new ReportingSnapshot(values, min, max, mean, deviation);
     }
 
     private static Number extremum(OptionalLong integral, Supplier<OptionalDouble> decimal, double factor) {

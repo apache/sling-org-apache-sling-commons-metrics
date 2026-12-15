@@ -33,18 +33,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Histogram;
+import com.codahale.metrics.Meter;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Snapshot;
+import com.codahale.metrics.Timer;
 import com.codahale.metrics.UniformReservoir;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.utils.json.JSONParser;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
+import org.apache.sling.commons.metrics.reporting.MetricsView;
 import org.apache.sling.testing.mock.osgi.MockOsgi;
 import org.junit.After;
 import org.junit.Assert;
@@ -55,6 +57,7 @@ import org.mockito.Mockito;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceListener;
+import org.osgi.framework.ServiceReference;
 import org.osgi.framework.ServiceRegistration;
 
 /** Tests reporting services in {@link MetricWebConsolePlugin}. */
@@ -437,7 +440,7 @@ public class ReportingWebConsoleTest {
     public void doesNotReadShadowedNativeSnapshots() {
         AtomicInteger snapshots = new AtomicInteger();
         MetricRegistry nativeRegistry = new MetricRegistry();
-        nativeRegistry.register("count", new Histogram(new UniformReservoir()) {
+        Timer timer = nativeRegistry.register("count", new Timer(new UniformReservoir()) {
             @Override
             public Snapshot getSnapshot() {
                 snapshots.incrementAndGet();
@@ -450,8 +453,154 @@ public class ReportingWebConsoleTest {
         Assert.assertEquals(17, count("sling:count"));
         Assert.assertEquals(0, snapshots.get());
         projected.unregister();
-        Assert.assertTrue(plugin.getConsolidatedRegistry().getHistograms().containsKey("sling:count"));
+        Assert.assertSame(timer, plugin.getConsolidatedRegistry().getTimers().get("sling:count"));
+        Assert.assertEquals(0, snapshots.get());
+        Assert.assertTrue(print(Format.TEXT).contains("sling:count"));
         Assert.assertEquals(1, snapshots.get());
+    }
+
+    @Test
+    public void preservesSuccessfulNullWithoutReadingTheNativeGaugeAgain() {
+        AtomicInteger reads = new AtomicInteger();
+        MetricRegistry registry = new MetricRegistry();
+        Gauge<String> gauge = registry.register("depth", (Gauge<String>) () -> {
+            reads.incrementAndGet();
+            return null;
+        });
+        var nativeService = context.registerService(
+                MetricRegistry.class, registry, new Hashtable<>(Map.of(MetricSource.NAME, "sling")));
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.gauge("depth", "Gauge", gauge::getValue),
+                new Hashtable<>(Map.of(
+                        MetricSource.NAME,
+                        "sling",
+                        MetricSource.ORIGINAL_SERVICE_ID,
+                        nativeService.getReference().getProperty(Constants.SERVICE_ID))));
+
+        Map<?, ?> gauges =
+                (Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("gauges");
+        Map<?, ?> depth = (Map<?, ?>) gauges.get("sling:depth");
+        Assert.assertNotNull(depth);
+        Assert.assertTrue(depth.containsKey("value"));
+        Assert.assertNull(depth.get("value"));
+        Assert.assertEquals(1, reads.get());
+    }
+
+    @Test
+    public void rejectsNonFiniteProjectedStatisticsWithoutLosingHealthyReadings() {
+        var validRates = Optional.of(new MetricSource.Rates(1, 2, 3, 4));
+        var invalidRates = Optional.of(new MetricSource.Rates(1, 2, Double.POSITIVE_INFINITY, 4));
+        var distribution = new MissingStatistic("unused");
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    sink.histogram("badQuantile", "Histogram", 1, new MissingStatistic("quantile", Double.NaN));
+                    sink.histogram("badMean", "Histogram", 1, new MissingStatistic("mean", Double.NaN));
+                    sink.histogram(
+                            "badDeviation",
+                            "Histogram",
+                            1,
+                            new MissingStatistic("deviation", Double.POSITIVE_INFINITY));
+                    sink.meter("badMeter", "Meter", 1, invalidRates);
+                    sink.timer("badRate", "Timer", 1, invalidRates, distribution, TimeUnit.NANOSECONDS);
+                    sink.timer(
+                            "badConversion",
+                            "Timer",
+                            1,
+                            validRates,
+                            new MissingStatistic("mean", Double.MAX_VALUE),
+                            TimeUnit.SECONDS);
+                    sink.histogram("fallback", "Histogram", 1, new MissingStatistic("mean", Double.NaN));
+                },
+                new Hashtable<>(Map.of(MetricSource.NAME, "test", MetricSource.PRIORITY, 4)));
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.histogram("fallback", "Histogram", 9, distribution),
+                new Hashtable<>(Map.of(MetricSource.NAME, "test", MetricSource.PRIORITY, 3)));
+        MetricRegistry registry = new MetricRegistry();
+        registry.counter("healthy").inc(7);
+        context.registerService(MetricRegistry.class, registry, new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+
+        String json = print(Format.JSON);
+        Assert.assertFalse(json.contains("test:bad"));
+        Assert.assertFalse(json.contains("NaN"));
+        Assert.assertFalse(json.contains("Infinity"));
+        var parsed = new JSONParser(json).getParsed();
+        var counters = (Map<?, ?>) parsed.get("counters");
+        var histograms = (Map<?, ?>) parsed.get("histograms");
+        Assert.assertEquals(7, ((Number) ((Map<?, ?>) counters.get("test:healthy")).get("count")).intValue());
+        Assert.assertEquals(9, ((Number) ((Map<?, ?>) histograms.get("test:fallback")).get("count")).intValue());
+    }
+
+    @Test
+    public void honorsAdapterOnlyAndCountOnlyReaders() {
+        MetricRegistry registry = new MetricRegistry();
+        Meter meter = registry.register("events", new Meter() {
+            @Override
+            public double getMeanRate() {
+                throw new AssertionError("Count-only readers must not sample rates");
+            }
+        });
+        meter.mark(7);
+        var nativeService = context.registerService(
+                MetricRegistry.class, registry, new Hashtable<>(Map.of(MetricSource.NAME, "native")));
+        context.registerService(
+                MetricSource.class,
+                sink -> {
+                    Assert.assertFalse(sink.needsRates());
+                    sink.counter("projected", "Counter", 1);
+                },
+                new Hashtable<>(Map.of(
+                        MetricSource.NAME,
+                        "alias",
+                        MetricSource.ORIGINAL_SERVICE_ID,
+                        nativeService.getReference().getProperty(Constants.SERVICE_ID))));
+
+        Assert.assertEquals(List.of("alias:projected"), countOnlyReadings(false));
+        Assert.assertEquals(List.of("native:projected", "native:events"), countOnlyReadings(true));
+    }
+
+    private List<String> countOnlyReadings(boolean includeNative) {
+        List<String> readings = new ArrayList<>();
+        view.collect(new MetricsView.Reader() {
+            @Override
+            public boolean includesNativeRegistries() {
+                return includeNative;
+            }
+
+            @Override
+            public boolean needsRates() {
+                return false;
+            }
+
+            @Override
+            public boolean accept(String registry, ServiceReference<?> source, String name, MetricSource reading) {
+                readings.add(registry + ":" + name);
+                if (name.equals("events")) {
+                    MetricSource.Sink sink = Mockito.mock(MetricSource.Sink.class);
+                    reading.collect(sink);
+                    Mockito.verify(sink)
+                            .meter(Mockito.eq(name), Mockito.anyString(), Mockito.eq(7L), Mockito.eq(Optional.empty()));
+                }
+                return true;
+            }
+        });
+        return readings;
+    }
+
+    @Test
+    public void limitsCollisionWarningsIndependentlyAndExpiresOldNames() {
+        CollisionWarnings warnings = new CollisionWarnings();
+        Assert.assertTrue(warnings.shouldWarn("first", 0));
+        Assert.assertTrue(warnings.shouldWarn("second", 0));
+        Assert.assertFalse(warnings.shouldWarn("first", 1));
+        Assert.assertFalse(warnings.shouldWarn("second", 1));
+        for (int i = 0; i < 254; i++) {
+            Assert.assertTrue(warnings.shouldWarn("name" + i, 1));
+        }
+        Assert.assertFalse(warnings.shouldWarn("overflow", 1));
+        Assert.assertTrue(warnings.shouldWarn("overflow", TimeUnit.MINUTES.toNanos(1)));
     }
 
     @Test
@@ -547,21 +696,22 @@ public class ReportingWebConsoleTest {
     }
 
     @Test
-    public void sharesAnInFlightAdapterGaugeAcrossConcurrentReaders() throws Exception {
+    public void keepsSharedGaugeReadWhenTheFirstCallerIsInterrupted() throws Exception {
         Semaphore release = new Semaphore(0);
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch joining = new CountDownLatch(1);
         var source = register("shared", 0, 1).getReference();
-        try (GaugeReads reads = new GaugeReads(5000)) {
-            FutureTask<Object> first = new FutureTask<>(() -> reads.read(source, "gauge", () -> {
-                started.countDown();
-                release.acquire();
-                return 7;
-            }));
-            FutureTask<Object> second = new FutureTask<>(() -> {
-                joining.countDown();
-                return reads.read(source, "gauge", () -> 9);
+        try (GaugeReads reads = new GaugeReads(5000, joining::countDown)) {
+            FutureTask<Gauge<?>> first = new FutureTask<>(() -> {
+                Gauge<?> result = reads.read(source, "gauge", () -> {
+                    started.countDown();
+                    release.acquire();
+                    return 7;
+                });
+                Assert.assertTrue(Thread.currentThread().isInterrupted());
+                return result;
             });
+            FutureTask<Gauge<?>> second = new FutureTask<>(() -> reads.read(source, "gauge", () -> 9));
             Thread owner = new Thread(first);
             Thread waiter = new Thread(second);
             owner.start();
@@ -569,10 +719,10 @@ public class ReportingWebConsoleTest {
                 Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
                 waiter.start();
                 Assert.assertTrue(joining.await(5, TimeUnit.SECONDS));
-                Assert.assertThrows(TimeoutException.class, () -> second.get(100, TimeUnit.MILLISECONDS));
+                owner.interrupt();
+                Assert.assertNull(first.get(5, TimeUnit.SECONDS));
                 release.release();
-                Assert.assertEquals(7, first.get(5, TimeUnit.SECONDS));
-                Assert.assertEquals(7, second.get(5, TimeUnit.SECONDS));
+                Assert.assertEquals(7, second.get(5, TimeUnit.SECONDS).getValue());
             } finally {
                 release.release();
                 owner.join(5000);
@@ -749,9 +899,17 @@ public class ReportingWebConsoleTest {
         }
     }
 
-    private record MissingStatistic(String missing) implements MetricSource.Distribution {
+    private record MissingStatistic(String name, OptionalDouble replacement) implements MetricSource.Distribution {
+        private MissingStatistic(String name) {
+            this(name, OptionalDouble.empty());
+        }
+
+        private MissingStatistic(String name, double value) {
+            this(name, OptionalDouble.of(value));
+        }
+
         private OptionalDouble value(String statistic) {
-            return missing.equals(statistic) ? OptionalDouble.empty() : OptionalDouble.of(1);
+            return name.equals(statistic) ? replacement : OptionalDouble.of(1);
         }
 
         @Override

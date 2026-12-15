@@ -30,7 +30,6 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 import com.codahale.metrics.ConsoleReporter;
 import com.codahale.metrics.Counter;
@@ -80,7 +79,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     private final transient MetricsView metrics;
     private static final String TEXT_CELL = "<td>%s</td>";
     private static final Logger LOG = LoggerFactory.getLogger(MetricWebConsolePlugin.class);
-    private final transient AtomicLong lastCollision = new AtomicLong();
+    private final transient CollisionWarnings collisionWarnings = new CollisionWarnings();
     private final transient GaugeReads gaugeReads;
 
     private final transient TimeUnit rateUnit = TimeUnit.SECONDS;
@@ -123,10 +122,14 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             boolean hasFractional = histograms.values().stream().anyMatch(ReportingRegistry::hasFractionalExtrema);
             ConsoleReporter reporter = ConsoleReporter.forRegistry(registry)
                     .outputTo(new PrintStream(new WriterOutputStream(printWriter)))
-                    .filter((name, metric) -> !hasFractional || !(metric instanceof Histogram))
                     .build();
             try {
-                reporter.report();
+                reporter.report(
+                        registry.getGauges(),
+                        registry.getCounters(),
+                        hasFractional ? Collections.emptySortedMap() : histograms,
+                        registry.getMeters(),
+                        registry.getTimers());
                 if (hasFractional) {
                     printHistograms(printWriter, histograms);
                 }
@@ -444,6 +447,17 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 warnCollision(qualified);
                 return false;
             }
+            if (reading instanceof NativeMetricSource nativeReading) {
+                Metric metric = nativeReading.metric();
+                if (!isRenderableNative(metric)) {
+                    return false;
+                }
+                if (metric instanceof Gauge<?> && wasProjected(projectedGauges, reference, name)) {
+                    return false;
+                }
+                registry.register(qualified, metric);
+                return true;
+            }
             reading.collect(new ReportingRegistry(
                     prefix,
                     registry,
@@ -457,16 +471,27 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
 
     private record RegistryGauge(long serviceId, String name) {}
 
+    private static boolean isRenderableNative(Metric metric) {
+        return metric instanceof Gauge<?>
+                || metric instanceof Counter
+                || metric instanceof Meter
+                || metric instanceof Histogram
+                || metric instanceof Timer;
+    }
+
+    private static boolean wasProjected(
+            Set<RegistryGauge> projectedGauges, ServiceReference<?> reference, String name) {
+        return reference.getProperty(Constants.SERVICE_ID) instanceof Long serviceId
+                && projectedGauges.contains(new RegistryGauge(serviceId, name));
+    }
+
     private static Gauge<?> nativeGauge(
             Set<RegistryGauge> projectedGauges,
             ServiceReference<?> reference,
             String name,
             String metric,
             Callable<?> gauge) {
-        Object id = reference.getProperty(Constants.SERVICE_ID);
-        return id instanceof Long serviceId && projectedGauges.contains(new RegistryGauge(serviceId, name))
-                ? null
-                : () -> readNativeGauge(metric, gauge);
+        return wasProjected(projectedGauges, reference, name) ? null : () -> readNativeGauge(metric, gauge);
     }
 
     private Gauge<?> projectedGauge(
@@ -478,12 +503,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
         if (reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID) instanceof Long originalId) {
             projectedGauges.add(new RegistryGauge(originalId, name));
         }
-        return captureGauge(reference, metric, gauge);
-    }
-
-    private Gauge<?> captureGauge(ServiceReference<?> reference, String name, Callable<?> gauge) {
-        Object value = gaugeReads.read(reference, name, gauge);
-        return value == null ? null : () -> value;
+        return gaugeReads.read(reference, metric, gauge);
     }
 
     private static Object readNativeGauge(String name, Callable<?> gauge) {
@@ -497,10 +517,8 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     }
 
     private void warnCollision(String name) {
-        long now = System.nanoTime();
-        long last = lastCollision.get();
-        if ((last == 0 || now - last >= TimeUnit.MINUTES.toNanos(1)) && lastCollision.compareAndSet(last, now)) {
-            LOG.warn("Multiple instruments render as metric '{}' (repeat collisions logged at debug)", name);
+        if (collisionWarnings.shouldWarn(name, System.nanoTime())) {
+            LOG.warn("Multiple instruments render as metric '{}'", name);
         } else {
             LOG.debug("Multiple instruments render as metric '{}'", name);
         }
