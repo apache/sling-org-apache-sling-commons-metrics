@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +40,7 @@ import com.codahale.metrics.Histogram;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Snapshot;
 import com.codahale.metrics.UniformReservoir;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.utils.json.JSONParser;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
@@ -200,22 +202,6 @@ public class ReportingWebConsoleTest {
     }
 
     @Test
-    public void preservesUnnamedNativeMetricNamesWithoutDuplicates() {
-        MetricRegistry registry = new MetricRegistry();
-        registry.counter("native").inc(11);
-        var nativeRegistration = context.registerService(MetricRegistry.class, registry, null);
-        Object id = nativeRegistration.getReference().getProperty(Constants.SERVICE_ID);
-        context.registerService(
-                MetricSource.class,
-                sink -> sink.counter("native", "Counter", 11),
-                new Hashtable<>(Map.of(MetricSource.NAME, "registry-" + id, MetricSource.ORIGINAL_SERVICE_ID, id)));
-
-        Assert.assertEquals(1, plugin.getConsolidatedRegistry().getCounters().size());
-        Assert.assertTrue(print(Format.JSON).contains("\"native\""));
-        Assert.assertFalse(print(Format.JSON).contains("registry-" + id));
-    }
-
-    @Test
     public void reordersSourcesAfterPriorityAndRankingChanges() {
         ServiceRegistration<MetricSource> first = register("shared", 4, 10);
         ServiceRegistration<MetricSource> second = register("shared", 4, 20);
@@ -293,9 +279,27 @@ public class ReportingWebConsoleTest {
         Assert.assertEquals(3.0, ((Number) timer.get("m5_rate")).doubleValue(), 0);
         Assert.assertEquals(4.0, ((Number) timer.get("m15_rate")).doubleValue(), 0);
         String text = print(Format.TEXT);
+        Assert.assertEquals(
+                1,
+                text.lines().filter(line -> line.startsWith("-- Histograms ")).count());
         Assert.assertTrue(text.contains("min = 0.25"));
         Assert.assertTrue(text.contains("max = 0.75"));
         Assert.assertTrue(text.contains(Long.toString(exact)));
+    }
+
+    @Test
+    public void escapesMetricNamesAndGaugeValuesInHtml() throws Exception {
+        MetricRegistry registry = new MetricRegistry();
+        registry.register("name<&>", (Gauge<String>) () -> "value<&>");
+        context.registerService(MetricRegistry.class, registry, null);
+        StringWriter body = new StringWriter();
+        HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
+        Mockito.when(response.getWriter()).thenReturn(new PrintWriter(body));
+
+        plugin.doGet(null, response);
+
+        Assert.assertTrue(body.toString().contains("<td>name&lt;&amp;&gt;</td>"));
+        Assert.assertTrue(body.toString().contains("<td>value&lt;&amp;&gt;</td>"));
     }
 
     @Test
@@ -449,10 +453,17 @@ public class ReportingWebConsoleTest {
         context.registerService(MetricRegistry.class, blank, new Hashtable<>(Map.of("name", "")));
         MetricRegistry unnamed = new MetricRegistry();
         unnamed.counter("requests").inc(7);
-        context.registerService(MetricRegistry.class, unnamed, null);
+        var registration = context.registerService(MetricRegistry.class, unnamed, null);
+        Object id = registration.getReference().getProperty(Constants.SERVICE_ID);
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.counter("requests", "Counter", 11),
+                new Hashtable<>(Map.of(MetricSource.NAME, "registry-" + id, MetricSource.ORIGINAL_SERVICE_ID, id)));
 
-        Assert.assertEquals(3, count(":requests"));
-        Assert.assertEquals(7, count("requests"));
+        var counters = plugin.getConsolidatedRegistry().getCounters();
+        Assert.assertEquals(2, counters.size());
+        Assert.assertEquals(3, counters.get(":requests").getCount());
+        Assert.assertEquals(7, counters.get("requests").getCount());
     }
 
     @Test
@@ -523,6 +534,42 @@ public class ReportingWebConsoleTest {
             Assert.assertEquals(9, gauges.get("native:ready").getValue());
         } finally {
             release.release(4);
+        }
+    }
+
+    @Test
+    public void sharesAnInFlightAdapterGaugeAcrossConcurrentReaders() throws Exception {
+        Semaphore release = new Semaphore(0);
+        CountDownLatch started = new CountDownLatch(1);
+        var source = register("shared", 0, 1).getReference();
+        try (GaugeReads reads = new GaugeReads(5000)) {
+            FutureTask<Object> first = new FutureTask<>(() -> reads.read(source, "gauge", () -> {
+                started.countDown();
+                release.acquire();
+                return 7;
+            }));
+            FutureTask<Object> second = new FutureTask<>(() -> reads.read(source, "gauge", () -> 9));
+            Thread owner = new Thread(first);
+            Thread waiter = new Thread(second);
+            owner.start();
+            try {
+                Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+                waiter.start();
+                long start = System.nanoTime();
+                while (!second.isDone()
+                        && waiter.getState() != Thread.State.TIMED_WAITING
+                        && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(4)) {
+                    Thread.sleep(1);
+                }
+                Assert.assertEquals(Thread.State.TIMED_WAITING, waiter.getState());
+                release.release();
+                Assert.assertEquals(7, first.get(5, TimeUnit.SECONDS));
+                Assert.assertEquals(7, second.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.release();
+                owner.join(5000);
+                waiter.join(5000);
+            }
         }
     }
 

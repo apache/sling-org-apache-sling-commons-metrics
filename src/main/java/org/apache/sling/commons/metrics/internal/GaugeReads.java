@@ -18,9 +18,10 @@
  */
 package org.apache.sling.commons.metrics.internal;
 
-import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -40,7 +41,8 @@ final class GaugeReads implements AutoCloseable {
 
     private final AtomicLong lastTimeout = new AtomicLong();
     private final AtomicLong lastSaturation = new AtomicLong();
-    private final Set<GaugeKey> active = ConcurrentHashMap.newKeySet();
+    private final ConcurrentMap<GaugeKey, FutureTask<Object>> active = new ConcurrentHashMap<>();
+    private final long waitMillis;
     private final ThreadPoolExecutor executor =
             new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
                 Thread thread = new Thread(task, "sling-metrics-console-gauge");
@@ -49,40 +51,63 @@ final class GaugeReads implements AutoCloseable {
                 return thread;
             });
 
+    GaugeReads() {
+        this(100);
+    }
+
+    GaugeReads(long waitMillis) {
+        this.waitMillis = waitMillis;
+    }
+
     /** Returns null if this gauge cannot provide a reading within the caller's wait. */
     Object read(ServiceReference<?> source, String name, Callable<?> gauge) {
         GaugeKey key = new GaugeKey(source, name);
-        if (!active.add(key)) {
-            return null;
-        }
-        FutureTask<Object> value = new FutureTask<>(gauge::call) {
+        FutureTask<Object> candidate = new FutureTask<>(gauge::call) {
             @Override
             public void run() {
                 try {
                     super.run();
                 } finally {
                     // Cancellation can finish the future before the provider stops.
-                    active.remove(key);
+                    active.remove(key, this);
                 }
             }
         };
-        try {
-            executor.execute(value);
-        } catch (RejectedExecutionException e) {
-            active.remove(key);
-            warn(lastSaturation, "No worker available to read metrics console gauge {}", name);
-            return null;
+        FutureTask<Object> existing = active.putIfAbsent(key, candidate);
+        FutureTask<Object> value = existing == null ? candidate : existing;
+        if (existing == null) {
+            boolean submitted = false;
+            try {
+                executor.execute(candidate);
+                submitted = true;
+            } catch (RejectedExecutionException e) {
+                warn(lastSaturation, "No worker available to read metrics console gauge {}", name);
+                return null;
+            } finally {
+                if (!submitted) {
+                    candidate.cancel(false);
+                    active.remove(key, candidate);
+                }
+            }
         }
         try {
-            return value.get(100, TimeUnit.MILLISECONDS);
+            return value.get(waitMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            value.cancel(true);
-            warn(lastTimeout, "Timed out reading metrics console gauge {}", name);
+            if (existing == null) {
+                value.cancel(true);
+                warn(lastTimeout, "Timed out reading metrics console gauge {}", name);
+            }
         } catch (InterruptedException e) {
-            value.cancel(true);
+            if (existing == null) {
+                value.cancel(true);
+            }
             Thread.currentThread().interrupt();
+        } catch (CancellationException e) {
+            return null;
         } catch (ExecutionException e) {
-            LOG.warn("Unable to read metrics console gauge {}", name, e.getCause());
+            if (existing == null) {
+                LOG.warn("Unable to read metrics console gauge {}", name, e.getCause());
+            }
         }
         return null;
     }

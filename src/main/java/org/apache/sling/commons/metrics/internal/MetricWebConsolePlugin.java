@@ -114,14 +114,17 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     public void print(PrintWriter printWriter, Format format, boolean isZip) {
         if (format == Format.TEXT) {
             MetricRegistry registry = getConsolidatedRegistry();
+            SortedMap<String, Histogram> histograms = registry.getHistograms();
+            boolean hasFractional = histograms.values().stream().anyMatch(ReportingRegistry::hasFractionalExtrema);
             ConsoleReporter reporter = ConsoleReporter.forRegistry(registry)
                     .outputTo(new PrintStream(new WriterOutputStream(printWriter)))
-                    .filter((name, metric) -> !(metric instanceof Histogram histogram)
-                            || !ReportingRegistry.hasFractionalExtrema(histogram))
+                    .filter((name, metric) -> !hasFractional || !(metric instanceof Histogram))
                     .build();
             try {
                 reporter.report();
-                printFractionalHistograms(printWriter, registry.getHistograms());
+                if (hasFractional) {
+                    printHistograms(printWriter, histograms);
+                }
             } finally {
                 reporter.close();
             }
@@ -419,6 +422,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     MetricRegistry getConsolidatedRegistry() {
         MetricRegistry registry = new MetricRegistry();
         Map<String, Metric> rendered = registry.getMetrics();
+        // A failed projection must not trigger an unbounded read of the same native gauge.
         Set<RegistryGauge> projectedGauges = new HashSet<>();
         metrics.collect((source, reference, name, reading) -> {
             boolean nativeRegistry = reference.getProperty(Constants.OBJECTCLASS) instanceof String[] types
@@ -479,17 +483,10 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
         }
     }
 
-    private static void printFractionalHistograms(PrintWriter writer, SortedMap<String, Histogram> histograms) {
-        boolean header = false;
+    private static void printHistograms(PrintWriter writer, SortedMap<String, Histogram> histograms) {
+        writer.println("-- Histograms ------------------------------------------------------------------");
         for (var entry : histograms.entrySet()) {
             Histogram histogram = entry.getValue();
-            if (!ReportingRegistry.hasFractionalExtrema(histogram)) {
-                continue;
-            }
-            if (!header) {
-                writer.println("-- Histograms ------------------------------------------------------------------");
-                header = true;
-            }
             Snapshot snapshot = histogram.getSnapshot();
             writer.printf(
                     "%s%n             count = %d%n               min = %s%n               max = %s%n",

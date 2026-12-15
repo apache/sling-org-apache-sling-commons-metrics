@@ -27,7 +27,7 @@ import org.osgi.framework.ServiceReference;
 public interface MetricsView {
     /**
      * Visits each metric in preference order until the reader accepts a reading.
-     * A collection does not invoke gauges; their suppliers remain deferred.
+     * The view leaves gauge evaluation to the reader.
      *
      * @param reader consumes the readings synchronously; must not be null
      * @throws IllegalArgumentException if the reader is null
