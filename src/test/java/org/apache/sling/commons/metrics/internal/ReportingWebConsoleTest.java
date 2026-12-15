@@ -47,8 +47,11 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.AdditionalAnswers;
+import org.mockito.Mockito;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
+import org.osgi.framework.ServiceListener;
 import org.osgi.framework.ServiceRegistration;
 
 /** Tests reporting services in {@link MetricWebConsolePlugin}. */
@@ -69,6 +72,20 @@ public class ReportingWebConsoleTest {
         plugin.deactivate();
         view.deactivate();
         MockOsgi.shutdown(context);
+    }
+
+    @Test
+    public void closesNativeTrackerIfOpeningSourceTrackerFails() throws Exception {
+        BundleContext failingContext = Mockito.mock(BundleContext.class, AdditionalAnswers.delegatesTo(context));
+        IllegalStateException failure = new IllegalStateException("test tracker setup failure");
+        Mockito.doThrow(failure)
+                .when(failingContext)
+                .addServiceListener(Mockito.any(ServiceListener.class), Mockito.contains(MetricSource.class.getName()));
+
+        Assert.assertSame(
+                failure,
+                Assert.assertThrows(IllegalStateException.class, () -> new AggregatedMetricsView(failingContext)));
+        Mockito.verify(failingContext).removeServiceListener(Mockito.any(ServiceListener.class));
     }
 
     @Test

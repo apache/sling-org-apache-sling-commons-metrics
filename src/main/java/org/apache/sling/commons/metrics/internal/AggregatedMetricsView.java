@@ -65,14 +65,26 @@ public final class AggregatedMetricsView implements MetricsView {
         }
         registries = new RankedServices<>(context, MetricRegistry.class, Comparator.reverseOrder());
         sources = new RankedServices<>(context, MetricSource.class, MetricSource::comparePreference);
-        registries.open();
-        sources.open();
+        try {
+            registries.open();
+            sources.open();
+        } catch (RuntimeException | LinkageError failure) {
+            try {
+                deactivate();
+            } catch (RuntimeException | LinkageError cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        }
     }
 
     @Deactivate
     void deactivate() {
-        sources.close();
-        registries.close();
+        try {
+            sources.close();
+        } finally {
+            registries.close();
+        }
     }
 
     /** {@inheritDoc} */
