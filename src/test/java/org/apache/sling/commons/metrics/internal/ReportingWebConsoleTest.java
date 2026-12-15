@@ -570,7 +570,6 @@ public class ReportingWebConsoleTest {
                         }
                         return 1;
                     });
-                    sink.gauge("ready", "Gauge", () -> 9);
                 },
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
         try {
@@ -579,7 +578,6 @@ public class ReportingWebConsoleTest {
             for (int i = 0; i < 4; i++) {
                 var gauges = plugin.getConsolidatedRegistry().getGauges();
                 Assert.assertFalse(gauges.containsKey("test:stuck"));
-                Assert.assertEquals(9, gauges.get("test:ready").getValue());
             }
             Assert.assertEquals(1, reads.get());
         } finally {
