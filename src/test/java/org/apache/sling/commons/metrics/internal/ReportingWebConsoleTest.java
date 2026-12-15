@@ -28,31 +28,50 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.codahale.metrics.Gauge;
+import com.codahale.metrics.Histogram;
 import com.codahale.metrics.MetricRegistry;
+import com.codahale.metrics.Snapshot;
+import com.codahale.metrics.UniformReservoir;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.utils.json.JSONParser;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
-import org.apache.sling.testing.mock.osgi.MockOsgi;
-import org.junit.After;
+import org.apache.sling.testing.mock.osgi.junit5.OsgiContext;
+import org.apache.sling.testing.mock.osgi.junit5.OsgiContextExtension;
 import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceRegistration;
 
 /** Tests reporting services in {@link MetricWebConsolePlugin}. */
+@ExtendWith(OsgiContextExtension.class)
 public class ReportingWebConsoleTest {
-    private final BundleContext context = MockOsgi.newBundleContext();
-    private final MetricWebConsolePlugin plugin = new MetricWebConsolePlugin(context);
+    private final OsgiContext osgi = new OsgiContext();
+    private BundleContext context;
+    private AggregatedMetricsView view;
+    private MetricWebConsolePlugin plugin;
 
-    @After
+    @BeforeEach
+    void setUp() {
+        context = osgi.bundleContext();
+        view = new AggregatedMetricsView(context);
+        plugin = new MetricWebConsolePlugin(view);
+    }
+
+    @AfterEach
     public void tearDown() {
-        MockOsgi.deactivate(plugin, context, Map.of());
-        MockOsgi.shutdown(context);
+        plugin.deactivate();
+        view.deactivate();
     }
 
     @Test
@@ -62,6 +81,10 @@ public class ReportingWebConsoleTest {
         nativeSling.counter("nativeOnly").inc();
         context.registerService(MetricRegistry.class, nativeSling, new Hashtable<>(Map.of("name", "sling")));
         register("oak", 3, 20);
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.counter("onlyLegacy", "Counter", 9),
+                new Hashtable<>(Map.of("name", "oak", MetricSource.PRIORITY, 3)));
         ServiceRegistration<MetricSource> oak = register("oak", 4, 30);
         ServiceRegistration<MetricSource> other = register("other", 4, 40);
 
@@ -70,7 +93,8 @@ public class ReportingWebConsoleTest {
                 plugin.getConsolidatedRegistry().getCounters().get("oak:count").getCount());
         Assert.assertTrue(print(Format.TEXT).contains("other:count"));
         Assert.assertEquals(
-                4, ((Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("counters")).size());
+                5, ((Map<?, ?>) new JSONParser(print(Format.JSON)).getParsed().get("counters")).size());
+        Assert.assertEquals(9, count("oak:onlyLegacy"));
         Assert.assertTrue(print(Format.TEXT).contains("sling:nativeOnly"));
 
         other.unregister();
@@ -337,6 +361,75 @@ public class ReportingWebConsoleTest {
     }
 
     @Test
+    public void doesNotReadShadowedNativeSnapshots() {
+        AtomicInteger snapshots = new AtomicInteger();
+        MetricRegistry nativeRegistry = new MetricRegistry();
+        nativeRegistry.register("count", new Histogram(new UniformReservoir()) {
+            @Override
+            public Snapshot getSnapshot() {
+                snapshots.incrementAndGet();
+                return super.getSnapshot();
+            }
+        });
+        context.registerService(MetricRegistry.class, nativeRegistry, new Hashtable<>(Map.of("name", "sling")));
+        ServiceRegistration<MetricSource> projected = register("sling", 4, 17);
+
+        Assert.assertEquals(17, count("sling:count"));
+        Assert.assertEquals(0, snapshots.get());
+        projected.unregister();
+        Assert.assertTrue(plugin.getConsolidatedRegistry().getHistograms().containsKey("sling:count"));
+        Assert.assertEquals(1, snapshots.get());
+    }
+
+    @Test
+    public void preservesBlankAndMissingNativeRegistryNames() {
+        MetricRegistry blank = new MetricRegistry();
+        blank.counter("requests").inc(3);
+        context.registerService(MetricRegistry.class, blank, new Hashtable<>(Map.of("name", "")));
+        MetricRegistry unnamed = new MetricRegistry();
+        unnamed.counter("requests").inc(7);
+        context.registerService(MetricRegistry.class, unnamed, null);
+
+        Assert.assertEquals(3, count(":requests"));
+        Assert.assertEquals(7, count("requests"));
+    }
+
+    @Test
+    public void preservesOverlappingNativeGaugeReads() throws Exception {
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        Semaphore release = new Semaphore(0);
+        AtomicInteger calls = new AtomicInteger();
+        MetricRegistry nativeRegistry = new MetricRegistry();
+        Gauge<Integer> gauge = () -> {
+            if (calls.incrementAndGet() == 1) {
+                firstStarted.countDown();
+                release.acquireUninterruptibly();
+            }
+            return 9;
+        };
+        nativeRegistry.register("ready", gauge);
+        context.registerService(MetricRegistry.class, nativeRegistry, new Hashtable<>(Map.of("name", "native")));
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try {
+            var first = callers.submit(() -> plugin.getConsolidatedRegistry()
+                    .getGauges()
+                    .get("native:ready")
+                    .getValue());
+            Assert.assertTrue(firstStarted.await(5, TimeUnit.SECONDS));
+            var second = callers.submit(() -> plugin.getConsolidatedRegistry()
+                    .getGauges()
+                    .get("native:ready")
+                    .getValue());
+            Assert.assertEquals(9, second.get(5, TimeUnit.SECONDS));
+            release.release();
+            Assert.assertEquals(9, first.get(5, TimeUnit.SECONDS));
+        } finally {
+            release.release();
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
     public void doesNotQueueGaugeReadsWhenAllWorkersAreBlocked() throws InterruptedException {
         CountDownLatch started = new CountDownLatch(4);
         Semaphore release = new Semaphore(0);
@@ -354,6 +447,10 @@ public class ReportingWebConsoleTest {
                     sink.gauge("overflow", "Gauge", rejectedReads::incrementAndGet);
                 },
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
+        MetricRegistry nativeRegistry = new MetricRegistry();
+        Gauge<Integer> ready = () -> 9;
+        nativeRegistry.register("ready", ready);
+        context.registerService(MetricRegistry.class, nativeRegistry, new Hashtable<>(Map.of("name", "native")));
         try {
             var gauges = plugin.getConsolidatedRegistry().getGauges();
             for (int i = 0; i < 4; i++) {
@@ -362,6 +459,7 @@ public class ReportingWebConsoleTest {
             Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
             Assert.assertNull(gauges.get("test:overflow").getValue());
             Assert.assertEquals(0, rejectedReads.get());
+            Assert.assertEquals(9, gauges.get("native:ready").getValue());
         } finally {
             release.release(4);
         }

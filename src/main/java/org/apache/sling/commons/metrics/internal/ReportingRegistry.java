@@ -47,8 +47,8 @@ final class ReportingRegistry implements MetricSource.Sink {
     private final MetricRegistry output;
     private final BiFunction<String, Callable<?>, ?> gaugeReader;
 
-    ReportingRegistry(String source, MetricRegistry output, BiFunction<String, Callable<?>, ?> gaugeReader) {
-        this.prefix = source + ":";
+    ReportingRegistry(String prefix, MetricRegistry output, BiFunction<String, Callable<?>, ?> gaugeReader) {
+        this.prefix = prefix;
         this.output = output;
         this.gaugeReader = gaugeReader;
     }

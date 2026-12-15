@@ -30,7 +30,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
-import org.apache.sling.commons.metrics.reporting.MetricSource;
 import org.osgi.framework.ServiceReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,7 +49,7 @@ final class GaugeReads implements AutoCloseable {
             });
 
     /** Returns null if this gauge cannot provide a reading within the caller's wait. */
-    Object read(ServiceReference<MetricSource> source, String name, Callable<?> gauge) {
+    Object read(ServiceReference<?> source, String name, Callable<?> gauge) {
         GaugeKey key = new GaugeKey(source, name);
         if (!active.add(key)) {
             return null;
@@ -101,5 +100,5 @@ final class GaugeReads implements AutoCloseable {
         }
     }
 
-    private record GaugeKey(ServiceReference<MetricSource> source, String name) {}
+    private record GaugeKey(ServiceReference<?> source, String name) {}
 }
