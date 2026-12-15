@@ -63,7 +63,7 @@ public final class AggregatedMetricsView implements MetricsView {
             throw new IllegalArgumentException("Reporting bundle context must not be null");
         }
         registries = new RankedServices<>(context, MetricRegistry.class, Comparator.reverseOrder());
-        sources = new RankedServices<>(context, MetricSource.class, MetricSource::comparePreference);
+        sources = new RankedServices<>(context, MetricSource.class, AggregatedMetricsView::comparePreference);
         try {
             registries.open();
             sources.open();
@@ -183,12 +183,33 @@ public final class AggregatedMetricsView implements MetricsView {
         return (Long) reference.getProperty(Constants.SERVICE_ID);
     }
 
+    private static int comparePreference(ServiceReference<MetricSource> first, ServiceReference<MetricSource> second) {
+        int priority = Integer.compare(
+                integerProperty(second, MetricSource.PRIORITY), integerProperty(first, MetricSource.PRIORITY));
+        if (priority != 0) {
+            return priority;
+        }
+        int rank = Integer.compare(
+                integerProperty(second, Constants.SERVICE_RANKING), integerProperty(first, Constants.SERVICE_RANKING));
+        if (rank != 0) {
+            return rank;
+        }
+        int id = Long.compare(originalId(first), originalId(second));
+        return id == 0 ? second.compareTo(first) : id;
+    }
+
+    private static int integerProperty(ServiceReference<?> reference, String key) {
+        return reference.getProperty(key) instanceof Integer number ? number : 0;
+    }
+
+    private static long originalId(ServiceReference<?> reference) {
+        return reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID) instanceof Long id ? id : serviceId(reference);
+    }
+
     private record RegistryKey(String name, long unnamedId) {}
 
     private static RegistryKey registryKey(String registry, ServiceReference<?> reference) {
-        Object original = reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID);
-        long id = original instanceof Long nativeId ? nativeId : serviceId(reference);
-        return new RegistryKey(registry, registry.isEmpty() ? id : 0L);
+        return new RegistryKey(registry, registry.isEmpty() ? originalId(reference) : 0L);
     }
 
     private static final class RankedServices<T> extends ServiceTracker<T, T> {

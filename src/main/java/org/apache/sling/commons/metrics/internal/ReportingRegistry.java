@@ -126,31 +126,31 @@ final class ReportingRegistry implements MetricSource.Sink {
             LOG.debug("Incomplete timer statistics for {}{}", prefix, name);
             return;
         }
-        Meter meter = capturedMeter(count, rates.get());
+        Rates reading = rates.get();
         output.register(prefix + name, new Timer() {
             @Override
             public long getCount() {
-                return meter.getCount();
+                return count;
             }
 
             @Override
             public double getMeanRate() {
-                return meter.getMeanRate();
+                return reading.mean();
             }
 
             @Override
             public double getOneMinuteRate() {
-                return meter.getOneMinuteRate();
+                return reading.oneMinute();
             }
 
             @Override
             public double getFiveMinuteRate() {
-                return meter.getFiveMinuteRate();
+                return reading.fiveMinutes();
             }
 
             @Override
             public double getFifteenMinuteRate() {
-                return meter.getFifteenMinuteRate();
+                return reading.fifteenMinutes();
             }
 
             @Override

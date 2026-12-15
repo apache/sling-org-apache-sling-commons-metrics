@@ -21,7 +21,6 @@ package org.apache.sling.commons.metrics.internal;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.PrintWriter;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -433,8 +432,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
         // A failed projection must not trigger an unbounded read of the same native gauge.
         Set<RegistryGauge> projectedGauges = new HashSet<>();
         metrics.collect((source, reference, name, reading) -> {
-            boolean nativeRegistry = reference.getProperty(Constants.OBJECTCLASS) instanceof String[] types
-                    && Arrays.asList(types).contains(MetricRegistry.class.getName());
+            boolean nativeRegistry = reading instanceof NativeMetricSource;
             if (source.isEmpty() && !nativeRegistry) {
                 return false;
             }
@@ -461,9 +459,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             reading.collect(new ReportingRegistry(
                     prefix,
                     registry,
-                    nativeRegistry
-                            ? (metric, gauge) -> nativeGauge(projectedGauges, reference, name, metric, gauge)
-                            : (metric, gauge) -> projectedGauge(projectedGauges, reference, name, metric, gauge)));
+                    (metric, gauge) -> projectedGauge(projectedGauges, reference, name, metric, gauge)));
             return rendered.containsKey(qualified);
         });
         return registry;
@@ -485,15 +481,6 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 && projectedGauges.contains(new RegistryGauge(serviceId, name));
     }
 
-    private static Gauge<?> nativeGauge(
-            Set<RegistryGauge> projectedGauges,
-            ServiceReference<?> reference,
-            String name,
-            String metric,
-            Callable<?> gauge) {
-        return wasProjected(projectedGauges, reference, name) ? null : () -> readNativeGauge(metric, gauge);
-    }
-
     private Gauge<?> projectedGauge(
             Set<RegistryGauge> projectedGauges,
             ServiceReference<?> reference,
@@ -504,16 +491,6 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             projectedGauges.add(new RegistryGauge(originalId, name));
         }
         return gaugeReads.read(reference, metric, gauge);
-    }
-
-    private static Object readNativeGauge(String name, Callable<?> gauge) {
-        try {
-            return gauge.call();
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IllegalStateException("Unable to read native gauge " + name, e);
-        }
     }
 
     private void warnCollision(String name) {

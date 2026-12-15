@@ -26,8 +26,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 import org.osgi.annotation.versioning.ConsumerType;
-import org.osgi.framework.Constants;
-import org.osgi.framework.ServiceReference;
 
 /**
  * Read-only view of one metric source. Register each source as an OSGi service
@@ -48,36 +46,6 @@ public interface MetricSource {
      * When the view also tracks that registry for the reader, the native name takes precedence.
      */
     String ORIGINAL_SERVICE_ID = "metric.source.original.service.id";
-
-    /**
-     * Orders reporting services by source priority, then by native OSGi service precedence.
-     * @param first first reporting registration
-     * @param second second reporting registration
-     * @return negative if the first service is preferred, positive if the second is preferred
-     */
-    static int comparePreference(ServiceReference<MetricSource> first, ServiceReference<MetricSource> second) {
-        int priority = Integer.compare(integerProperty(second, PRIORITY), integerProperty(first, PRIORITY));
-        if (priority != 0) {
-            return priority;
-        }
-        int rank = Integer.compare(
-                integerProperty(second, Constants.SERVICE_RANKING), integerProperty(first, Constants.SERVICE_RANKING));
-        if (rank != 0) {
-            return rank;
-        }
-        int id = Long.compare(originalId(first), originalId(second));
-        return id == 0 ? second.compareTo(first) : id;
-    }
-
-    private static int integerProperty(ServiceReference<MetricSource> reference, String key) {
-        Object value = reference.getProperty(key);
-        return value instanceof Integer number ? number : 0;
-    }
-
-    private static long originalId(ServiceReference<MetricSource> reference) {
-        Object value = reference.getProperty(ORIGINAL_SERVICE_ID);
-        return value instanceof Long id ? id : (Long) reference.getProperty(Constants.SERVICE_ID);
-    }
 
     /**
      * Enumerates metrics using their original names, without a registry prefix.
