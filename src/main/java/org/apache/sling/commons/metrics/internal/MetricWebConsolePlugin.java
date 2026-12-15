@@ -48,6 +48,7 @@ import org.apache.felix.inventory.Format;
 import org.apache.felix.inventory.InventoryPrinter;
 import org.apache.sling.commons.metrics.reporting.MetricsView;
 import org.osgi.framework.Constants;
+import org.osgi.framework.ServiceReference;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Deactivate;
@@ -421,9 +422,10 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             if (source.isEmpty() && !nativeRegistry) {
                 return false;
             }
-            String prefix = nativeRegistry && reference.getProperty(METRIC_REGISTRY_NAME) instanceof String raw
-                    ? raw + ":"
-                    : source.isEmpty() ? "" : source + ":";
+            String prefix = source.isEmpty() ? "" : source + ":";
+            if (nativeRegistry && reference.getProperty(METRIC_REGISTRY_NAME) instanceof String raw) {
+                prefix = raw + ":";
+            }
             String qualified = prefix + name;
             if (rendered.containsKey(qualified)) {
                 warnCollision(qualified);
@@ -433,11 +435,16 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                     prefix,
                     registry,
                     (metric, gauge) -> nativeRegistry
-                            ? readNativeGauge(metric, gauge)
-                            : gaugeReads.read(reference, metric, gauge)));
+                            ? () -> readNativeGauge(metric, gauge)
+                            : captureGauge(reference, metric, gauge)));
             return rendered.containsKey(qualified);
         });
         return registry;
+    }
+
+    private Gauge<?> captureGauge(ServiceReference<?> reference, String name, Callable<?> gauge) {
+        Object value = gaugeReads.read(reference, name, gauge);
+        return value == null ? null : () -> value;
     }
 
     private static Object readNativeGauge(String name, Callable<?> gauge) {

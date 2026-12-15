@@ -48,8 +48,10 @@ import org.slf4j.LoggerFactory;
 @Component(service = MetricsView.class)
 public final class AggregatedMetricsView implements MetricsView {
     private static final Logger LOG = LoggerFactory.getLogger(AggregatedMetricsView.class);
+    private static final int MAX_COLLISION_WARNINGS = 256;
     private final RankedServices<MetricRegistry> registries;
     private final RankedServices<MetricSource> sources;
+    private final Map<String, Long> collisionWarnings = new LinkedHashMap<>();
 
     /**
      * Tracks native registries and adapter services in the reporting bundle's class space.
@@ -101,12 +103,40 @@ public final class AggregatedMetricsView implements MetricsView {
             }
             offer(reader, accepted, name, reference, entry.getValue());
         }
+        Map<RegistryKey, Set<String>> acceptedNative = new HashMap<>();
         for (var entry : nativeRegistries) {
             var reference = entry.getKey();
             String name = registryName(reference);
-            Set<String> claimed = accepted.computeIfAbsent(registryKey(name, reference), unused -> new HashSet<>());
-            offer(reader, accepted, name, reference, new NativeMetricSource(entry.getValue(), claimed));
+            RegistryKey key = registryKey(name, reference);
+            Set<String> claimed = accepted.computeIfAbsent(key, unused -> new HashSet<>());
+            Set<String> nativeNames = acceptedNative.computeIfAbsent(key, unused -> new HashSet<>());
+            NativeMetricSource.offer(entry.getValue(), reader.needsRates(), (instrument, reading) -> {
+                if (nativeNames.contains(instrument)) {
+                    warnCollision(name + ":" + instrument);
+                } else if (offerReading(reader, claimed, name, reference, instrument, reading)) {
+                    nativeNames.add(instrument);
+                }
+            });
         }
+    }
+
+    private void warnCollision(String qualified) {
+        long now = System.nanoTime();
+        synchronized (collisionWarnings) {
+            Long previous = collisionWarnings.get(qualified);
+            if (previous != null && now - previous < TimeUnit.MINUTES.toNanos(1)) {
+                return;
+            }
+            if (previous == null && collisionWarnings.size() >= MAX_COLLISION_WARNINGS) {
+                collisionWarnings.values().removeIf(timestamp -> now - timestamp >= TimeUnit.MINUTES.toNanos(1));
+                if (collisionWarnings.size() >= MAX_COLLISION_WARNINGS) {
+                    LOG.debug("Duplicate Metric name found {}", qualified);
+                    return;
+                }
+            }
+            collisionWarnings.put(qualified, now);
+        }
+        LOG.warn("Duplicate Metric name found {}", qualified);
     }
 
     private static void offer(
@@ -124,17 +154,28 @@ public final class AggregatedMetricsView implements MetricsView {
             return;
         }
         // Publish only after the source has completed, so failed sources cannot claim a metric.
-        batch.readings.forEach((name, reading) -> {
-            if (!names.contains(name)) {
-                try {
-                    if (reader.accept(registry, reference, name, reading)) {
-                        names.add(name);
-                    }
-                } catch (RuntimeException | LinkageError e) {
-                    LOG.warn("Unable to render metric '{}' from service {}", name, serviceId(reference), e);
-                }
+        batch.readings.forEach((name, reading) -> offerReading(reader, names, registry, reference, name, reading));
+    }
+
+    private static boolean offerReading(
+            Reader reader,
+            Set<String> accepted,
+            String registry,
+            ServiceReference<?> reference,
+            String name,
+            MetricSource reading) {
+        if (accepted.contains(name)) {
+            return false;
+        }
+        try {
+            if (reader.accept(registry, reference, name, reading)) {
+                accepted.add(name);
+                return true;
             }
-        });
+        } catch (RuntimeException | LinkageError e) {
+            LOG.warn("Unable to render metric '{}' from service {}", name, serviceId(reference), e);
+        }
+        return false;
     }
 
     private static String registryName(ServiceReference<?> reference) {

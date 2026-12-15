@@ -45,6 +45,7 @@ final class GaugeReads implements AutoCloseable {
             new ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
                 Thread thread = new Thread(task, "sling-metrics-console-gauge");
                 thread.setDaemon(true);
+                thread.setContextClassLoader(GaugeReads.class.getClassLoader());
                 return thread;
             });
 

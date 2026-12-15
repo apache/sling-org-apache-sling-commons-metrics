@@ -42,36 +42,33 @@ import com.codahale.metrics.UniformReservoir;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.utils.json.JSONParser;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
-import org.apache.sling.testing.mock.osgi.junit5.OsgiContext;
-import org.apache.sling.testing.mock.osgi.junit5.OsgiContextExtension;
+import org.apache.sling.testing.mock.osgi.MockOsgi;
+import org.junit.After;
 import org.junit.Assert;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.Before;
+import org.junit.Test;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Constants;
 import org.osgi.framework.ServiceRegistration;
 
 /** Tests reporting services in {@link MetricWebConsolePlugin}. */
-@ExtendWith(OsgiContextExtension.class)
 public class ReportingWebConsoleTest {
-    private final OsgiContext osgi = new OsgiContext();
     private BundleContext context;
     private AggregatedMetricsView view;
     private MetricWebConsolePlugin plugin;
 
-    @BeforeEach
-    void setUp() {
-        context = osgi.bundleContext();
+    @Before
+    public void setUp() {
+        context = MockOsgi.newBundleContext();
         view = new AggregatedMetricsView(context);
         plugin = new MetricWebConsolePlugin(view);
     }
 
-    @AfterEach
+    @After
     public void tearDown() {
         plugin.deactivate();
         view.deactivate();
+        MockOsgi.shutdown(context);
     }
 
     @Test
@@ -300,6 +297,12 @@ public class ReportingWebConsoleTest {
                     sink.histogram("missingMax", "Histogram", 7, new MissingStatistic("max"));
                     sink.histogram("missingMean", "Histogram", 7, new MissingStatistic("mean"));
                     sink.histogram("missingDeviation", "Histogram", 7, new MissingStatistic("deviation"));
+                    sink.histogram(
+                            "nonFiniteMaximum",
+                            "Histogram",
+                            7,
+                            new TestDistribution(
+                                    1, Double.POSITIVE_INFINITY, OptionalLong.empty(), new AtomicInteger()));
                     sink.timer("missingTimerRates", "Timer", 8, Optional.empty(), distribution, TimeUnit.MILLISECONDS);
                     sink.timer(
                             "missingTimerSnapshot",
@@ -356,8 +359,25 @@ public class ReportingWebConsoleTest {
                 },
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
         var gauges = plugin.getConsolidatedRegistry().getGauges();
-        Assert.assertNull(gauges.get("test:failing").getValue());
+        Assert.assertFalse(gauges.containsKey("test:failing"));
         Assert.assertEquals(9, gauges.get("test:ready").getValue());
+    }
+
+    @Test
+    public void usesNativeGaugeWhenPreferredGaugeFails() {
+        MetricRegistry nativeRegistry = new MetricRegistry();
+        nativeRegistry.register("depth", (Gauge<Integer>) () -> 42);
+        context.registerService(MetricRegistry.class, nativeRegistry, new Hashtable<>(Map.of("name", "sling")));
+        context.registerService(
+                MetricSource.class,
+                sink -> sink.gauge("depth", "Gauge", () -> {
+                    throw new IllegalStateException("test gauge failed");
+                }),
+                new Hashtable<>(Map.of(MetricSource.NAME, "sling")));
+
+        Assert.assertEquals(
+                42,
+                plugin.getConsolidatedRegistry().getGauges().get("sling:depth").getValue());
     }
 
     @Test
@@ -454,10 +474,10 @@ public class ReportingWebConsoleTest {
         try {
             var gauges = plugin.getConsolidatedRegistry().getGauges();
             for (int i = 0; i < 4; i++) {
-                Assert.assertNull(gauges.get("test:blocked-" + i).getValue());
+                Assert.assertFalse(gauges.containsKey("test:blocked-" + i));
             }
             Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
-            Assert.assertNull(gauges.get("test:overflow").getValue());
+            Assert.assertFalse(gauges.containsKey("test:overflow"));
             Assert.assertEquals(0, rejectedReads.get());
             Assert.assertEquals(9, gauges.get("native:ready").getValue());
         } finally {
@@ -475,10 +495,9 @@ public class ReportingWebConsoleTest {
                     return 1;
                 }),
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
-        var gauge = plugin.getConsolidatedRegistry().getGauges().get("test:waiting");
         Thread.currentThread().interrupt();
         try {
-            Assert.assertNull(gauge.getValue());
+            Assert.assertFalse(plugin.getConsolidatedRegistry().getGauges().containsKey("test:waiting"));
             Assert.assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
@@ -507,7 +526,7 @@ public class ReportingWebConsoleTest {
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
         try {
             var gauges = plugin.getConsolidatedRegistry().getGauges();
-            Assert.assertNull(gauges.get("test:slow").getValue());
+            Assert.assertFalse(gauges.containsKey("test:slow"));
             Assert.assertTrue(interrupted.await(5, TimeUnit.SECONDS));
             Assert.assertEquals(9, gauges.get("test:ready").getValue());
         } finally {
@@ -538,20 +557,39 @@ public class ReportingWebConsoleTest {
                 },
                 new Hashtable<>(Map.of(MetricSource.NAME, "test")));
         try {
-            Assert.assertNull(plugin.getConsolidatedRegistry()
-                    .getGauges()
-                    .get("test:stuck")
-                    .getValue());
+            Assert.assertFalse(plugin.getConsolidatedRegistry().getGauges().containsKey("test:stuck"));
             Assert.assertTrue(interrupted.await(5, TimeUnit.SECONDS));
             for (int i = 0; i < 4; i++) {
                 var gauges = plugin.getConsolidatedRegistry().getGauges();
-                Assert.assertNull(gauges.get("test:stuck").getValue());
+                Assert.assertFalse(gauges.containsKey("test:stuck"));
                 Assert.assertEquals(9, gauges.get("test:ready").getValue());
             }
             Assert.assertEquals(1, reads.get());
         } finally {
             release.countDown();
         }
+    }
+
+    @Test
+    public void preservesNativeDistributionStatisticsAndTimerUnits() {
+        MetricRegistry registry = new MetricRegistry();
+        Histogram histogram = registry.register("sizes", new Histogram(new UniformReservoir()));
+        histogram.update(3);
+        histogram.update(9);
+        registry.timer("latency").update(5, TimeUnit.MILLISECONDS);
+        context.registerService(MetricRegistry.class, registry, new Hashtable<>(Map.of("name", "sling")));
+
+        var parsed = new JSONParser(print(Format.JSON)).getParsed();
+        Map<?, ?> histograms = (Map<?, ?>) parsed.get("histograms");
+        Map<?, ?> sizes = (Map<?, ?>) histograms.get("sling:sizes");
+        Assert.assertEquals(2, ((Number) sizes.get("count")).intValue());
+        Assert.assertEquals(3, ((Number) sizes.get("min")).intValue());
+        Assert.assertEquals(9, ((Number) sizes.get("max")).intValue());
+        Assert.assertEquals(6, ((Number) sizes.get("p50")).doubleValue(), 0);
+        Map<?, ?> timers = (Map<?, ?>) parsed.get("timers");
+        Map<?, ?> latency = (Map<?, ?>) timers.get("sling:latency");
+        Assert.assertEquals(5, ((Number) latency.get("p50")).doubleValue(), 0);
+        Assert.assertEquals("milliseconds", latency.get("duration_units"));
     }
 
     private ServiceRegistration<MetricSource> register(String name, int ranking, long count) {

@@ -41,9 +41,9 @@ public interface MetricSource {
      * The Sling Web Console prefers projected metrics and retains native metrics absent from the projection.
      */
     String NAME = "name";
-    /** Optional priority compared before OSGi service ranking. */
+    /** Optional {@link Integer} priority compared before OSGi service ranking. */
     String PRIORITY = "metric.source.priority";
-    /** ID of the native service represented by an adapter. */
+    /** {@link Long} OSGi service ID of the native registry represented by an adapter. */
     String ORIGINAL_SERVICE_ID = "metric.source.original.service.id";
 
     /**

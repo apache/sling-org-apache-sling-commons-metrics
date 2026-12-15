@@ -21,8 +21,8 @@ package org.apache.sling.commons.metrics.internal;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
@@ -34,36 +34,24 @@ import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.Snapshot;
 import com.codahale.metrics.Timer;
 import org.apache.sling.commons.metrics.reporting.MetricSource;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /** Projects the Metrics 3 registry in this bundle's class space. */
-record NativeMetricSource(MetricRegistry registry, Set<String> claimed) implements MetricSource {
-    private static final Logger LOG = LoggerFactory.getLogger(NativeMetricSource.class);
+final class NativeMetricSource {
+    private NativeMetricSource() {}
 
-    /** {@inheritDoc} */
-    @Override
-    public void collect(Sink sink) {
-        registry.getMetrics().forEach((name, metric) -> {
-            if (claimed.contains(name)) {
-                return;
-            }
-            try {
-                emit(sink, name, metric);
-            } catch (RuntimeException | LinkageError e) {
-                LOG.warn("Unable to collect native instrument {}", name, e);
-            }
-        });
+    static void offer(MetricRegistry registry, boolean needsRates, BiConsumer<String, MetricSource> accept) {
+        registry.getMetrics()
+                .forEach((name, metric) -> accept.accept(name, sink -> emit(sink, name, metric, needsRates)));
     }
 
-    private static void emit(Sink sink, String name, Metric metric) {
+    private static void emit(MetricSource.Sink sink, String name, Metric metric, boolean needsRates) {
         String type = metric.getClass().getName();
         if (metric instanceof Gauge<?> gauge) {
             sink.gauge(name, type, gauge::getValue);
         } else if (metric instanceof Counter counter) {
             sink.counter(name, type, counter.getCount());
         } else if (metric instanceof Meter meter) {
-            sink.meter(name, type, meter.getCount(), rates(sink, meter));
+            sink.meter(name, type, meter.getCount(), rates(needsRates, meter));
         } else if (metric instanceof Histogram histogram) {
             sink.histogram(name, type, histogram.getCount(), new DistributionSnapshot(histogram.getSnapshot()));
         } else if (metric instanceof Timer timer) {
@@ -71,15 +59,15 @@ record NativeMetricSource(MetricRegistry registry, Set<String> claimed) implemen
                     name,
                     type,
                     timer.getCount(),
-                    rates(sink, timer),
+                    rates(needsRates, timer),
                     new DistributionSnapshot(timer.getSnapshot()),
                     TimeUnit.NANOSECONDS);
         }
     }
 
-    private static Optional<Rates> rates(Sink sink, Metered metric) {
-        return sink.needsRates()
-                ? Optional.of(new Rates(
+    private static Optional<MetricSource.Rates> rates(boolean needsRates, Metered metric) {
+        return needsRates
+                ? Optional.of(new MetricSource.Rates(
                         metric.getMeanRate(),
                         metric.getOneMinuteRate(),
                         metric.getFiveMinuteRate(),
@@ -87,7 +75,7 @@ record NativeMetricSource(MetricRegistry registry, Set<String> claimed) implemen
                 : Optional.empty();
     }
 
-    private record DistributionSnapshot(Snapshot snapshot) implements Distribution {
+    private record DistributionSnapshot(Snapshot snapshot) implements MetricSource.Distribution {
         @Override
         public OptionalDouble quantile(double fraction) {
             return OptionalDouble.of(snapshot.getValue(fraction));
@@ -105,12 +93,12 @@ record NativeMetricSource(MetricRegistry registry, Set<String> claimed) implemen
 
         @Override
         public OptionalDouble min() {
-            return OptionalDouble.of(snapshot.getMin());
+            return OptionalDouble.of((double) snapshot.getMin());
         }
 
         @Override
         public OptionalDouble max() {
-            return OptionalDouble.of(snapshot.getMax());
+            return OptionalDouble.of((double) snapshot.getMax());
         }
 
         @Override

@@ -45,18 +45,22 @@ final class ReportingRegistry implements MetricSource.Sink {
 
     private final String prefix;
     private final MetricRegistry output;
-    private final BiFunction<String, Callable<?>, ?> gaugeReader;
+    private final BiFunction<String, Callable<?>, Gauge<?>> gaugeReader;
 
-    ReportingRegistry(String prefix, MetricRegistry output, BiFunction<String, Callable<?>, ?> gaugeReader) {
+    ReportingRegistry(String prefix, MetricRegistry output, BiFunction<String, Callable<?>, Gauge<?>> gaugeReader) {
         this.prefix = prefix;
         this.output = output;
         this.gaugeReader = gaugeReader;
     }
 
-    /** Defers the gauge read until a renderer needs the value. */
+    /** Registers a gauge only when this reader can use it. */
     @Override
     public void gauge(String name, String type, Callable<?> value) {
-        output.register(prefix + name, (Gauge<?>) () -> gaugeReader.apply(prefix + name, value));
+        String qualified = prefix + name;
+        Gauge<?> gauge = gaugeReader.apply(qualified, value);
+        if (gauge != null) {
+            output.register(qualified, gauge);
+        }
     }
 
     /** Captures the current count for this rendering. */
@@ -185,7 +189,11 @@ final class ReportingRegistry implements MetricSource.Sink {
             return Double.valueOf(integral.getAsLong() * factor);
         }
         OptionalDouble reading = decimal.get();
-        return reading.isEmpty() ? null : Double.valueOf(reading.getAsDouble() * factor);
+        if (reading.isEmpty()) {
+            return null;
+        }
+        double value = reading.getAsDouble() * factor;
+        return Double.isFinite(value) ? Double.valueOf(value) : null;
     }
 
     /** Retains the captured precision instead of narrowing to a Dropwizard long. */
