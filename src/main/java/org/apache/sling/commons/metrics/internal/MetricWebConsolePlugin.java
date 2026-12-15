@@ -439,24 +439,42 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 warnCollision(qualified);
                 return false;
             }
-            reading.collect(new ReportingRegistry(prefix, registry, (metric, gauge) -> {
-                if (nativeRegistry) {
-                    Object id = reference.getProperty(Constants.SERVICE_ID);
-                    return id instanceof Long serviceId && projectedGauges.contains(new RegistryGauge(serviceId, name))
-                            ? null
-                            : () -> readNativeGauge(metric, gauge);
-                }
-                if (reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID) instanceof Long originalId) {
-                    projectedGauges.add(new RegistryGauge(originalId, name));
-                }
-                return captureGauge(reference, metric, gauge);
-            }));
+            reading.collect(new ReportingRegistry(
+                    prefix,
+                    registry,
+                    nativeRegistry
+                            ? (metric, gauge) -> nativeGauge(projectedGauges, reference, name, metric, gauge)
+                            : (metric, gauge) -> projectedGauge(projectedGauges, reference, name, metric, gauge)));
             return rendered.containsKey(qualified);
         });
         return registry;
     }
 
     private record RegistryGauge(long serviceId, String name) {}
+
+    private static Gauge<?> nativeGauge(
+            Set<RegistryGauge> projectedGauges,
+            ServiceReference<?> reference,
+            String name,
+            String metric,
+            Callable<?> gauge) {
+        Object id = reference.getProperty(Constants.SERVICE_ID);
+        return id instanceof Long serviceId && projectedGauges.contains(new RegistryGauge(serviceId, name))
+                ? null
+                : () -> readNativeGauge(metric, gauge);
+    }
+
+    private Gauge<?> projectedGauge(
+            Set<RegistryGauge> projectedGauges,
+            ServiceReference<?> reference,
+            String name,
+            String metric,
+            Callable<?> gauge) {
+        if (reference.getProperty(MetricSource.ORIGINAL_SERVICE_ID) instanceof Long originalId) {
+            projectedGauges.add(new RegistryGauge(originalId, name));
+        }
+        return captureGauge(reference, metric, gauge);
+    }
 
     private Gauge<?> captureGauge(ServiceReference<?> reference, String name, Callable<?> gauge) {
         Object value = gaugeReads.read(reference, name, gauge);

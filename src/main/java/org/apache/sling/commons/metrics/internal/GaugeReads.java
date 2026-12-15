@@ -75,20 +75,8 @@ final class GaugeReads implements AutoCloseable {
         };
         FutureTask<Object> existing = active.putIfAbsent(key, candidate);
         FutureTask<Object> value = existing == null ? candidate : existing;
-        if (existing == null) {
-            boolean submitted = false;
-            try {
-                executor.execute(candidate);
-                submitted = true;
-            } catch (RejectedExecutionException e) {
-                warn(lastSaturation, "No worker available to read metrics console gauge {}", name);
-                return null;
-            } finally {
-                if (!submitted) {
-                    candidate.cancel(false);
-                    active.remove(key, candidate);
-                }
-            }
+        if (existing == null && !submit(key, candidate)) {
+            return null;
         }
         try {
             return value.get(waitMillis, TimeUnit.MILLISECONDS);
@@ -110,6 +98,23 @@ final class GaugeReads implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private boolean submit(GaugeKey key, FutureTask<Object> candidate) {
+        boolean submitted = false;
+        try {
+            executor.execute(candidate);
+            submitted = true;
+            return true;
+        } catch (RejectedExecutionException e) {
+            warn(lastSaturation, "No worker available to read metrics console gauge {}", key.name());
+            return false;
+        } finally {
+            if (!submitted) {
+                candidate.cancel(false);
+                active.remove(key, candidate);
+            }
+        }
     }
 
     /** Interrupts any reads still running when the console stops. */

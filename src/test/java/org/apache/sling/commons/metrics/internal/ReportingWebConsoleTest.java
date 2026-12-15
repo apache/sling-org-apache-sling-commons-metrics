@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.codahale.metrics.Gauge;
@@ -541,6 +542,7 @@ public class ReportingWebConsoleTest {
     public void sharesAnInFlightAdapterGaugeAcrossConcurrentReaders() throws Exception {
         Semaphore release = new Semaphore(0);
         CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch joining = new CountDownLatch(1);
         var source = register("shared", 0, 1).getReference();
         try (GaugeReads reads = new GaugeReads(5000)) {
             FutureTask<Object> first = new FutureTask<>(() -> reads.read(source, "gauge", () -> {
@@ -548,20 +550,18 @@ public class ReportingWebConsoleTest {
                 release.acquire();
                 return 7;
             }));
-            FutureTask<Object> second = new FutureTask<>(() -> reads.read(source, "gauge", () -> 9));
+            FutureTask<Object> second = new FutureTask<>(() -> {
+                joining.countDown();
+                return reads.read(source, "gauge", () -> 9);
+            });
             Thread owner = new Thread(first);
             Thread waiter = new Thread(second);
             owner.start();
             try {
                 Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
                 waiter.start();
-                long start = System.nanoTime();
-                while (!second.isDone()
-                        && waiter.getState() != Thread.State.TIMED_WAITING
-                        && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(4)) {
-                    Thread.sleep(1);
-                }
-                Assert.assertEquals(Thread.State.TIMED_WAITING, waiter.getState());
+                Assert.assertTrue(joining.await(5, TimeUnit.SECONDS));
+                Assert.assertThrows(TimeoutException.class, () -> second.get(100, TimeUnit.MILLISECONDS));
                 release.release();
                 Assert.assertEquals(7, first.get(5, TimeUnit.SECONDS));
                 Assert.assertEquals(7, second.get(5, TimeUnit.SECONDS));
