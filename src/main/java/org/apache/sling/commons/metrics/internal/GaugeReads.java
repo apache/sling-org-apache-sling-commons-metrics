@@ -68,7 +68,7 @@ final class GaugeReads implements AutoCloseable {
     }
 
     /** Captures the result, including a successful null, or returns no gauge if the read failed. */
-    Gauge<?> read(ServiceReference<?> source, String name, Callable<?> gauge) {
+    Gauge<Object> read(ServiceReference<?> source, String name, Callable<?> gauge) {
         GaugeKey key = new GaugeKey(source, name);
         Reading candidate = new Reading(key, gauge);
         Reading value = active.compute(key, (unused, existing) -> {

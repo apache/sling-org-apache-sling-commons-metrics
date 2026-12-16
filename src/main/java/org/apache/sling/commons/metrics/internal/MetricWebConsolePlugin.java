@@ -446,15 +446,8 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 return false;
             }
             if (reading instanceof NativeMetricSource nativeReading) {
-                Metric metric = nativeReading.metric();
-                if (!isRenderableNative(metric)) {
-                    return false;
-                }
-                if (metric instanceof Gauge<?> && wasProjected(projectedGauges, reference, name)) {
-                    return false;
-                }
-                registry.register(qualified, metric);
-                return true;
+                return registerNativeMetric(
+                        registry, qualified, nativeReading.metric(), projectedGauges, reference, name);
             }
             reading.collect(new ReportingRegistry(
                     prefix,
@@ -466,6 +459,21 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
     }
 
     private record RegistryGauge(long serviceId, String name) {}
+
+    private static boolean registerNativeMetric(
+            MetricRegistry registry,
+            String qualified,
+            Metric metric,
+            Set<RegistryGauge> projectedGauges,
+            ServiceReference<?> reference,
+            String name) {
+        if (!isRenderableNative(metric)
+                || (metric instanceof Gauge<?> && wasProjected(projectedGauges, reference, name))) {
+            return false;
+        }
+        registry.register(qualified, metric);
+        return true;
+    }
 
     private static boolean isRenderableNative(Metric metric) {
         return metric instanceof Gauge<?>
@@ -481,7 +489,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
                 && projectedGauges.contains(new RegistryGauge(serviceId, name));
     }
 
-    private Gauge<?> projectedGauge(
+    private Gauge<Object> projectedGauge(
             Set<RegistryGauge> projectedGauges,
             ServiceReference<?> reference,
             String name,
