@@ -74,6 +74,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
      * ServiceRegistry might have multiple instances of MetricRegistry
      */
     public static final String METRIC_REGISTRY_NAME = "name";
+
     public static final String DIV_CLASS_TABLE = "<div class='table'>";
     public static final String THEAD = "<thead>";
     public static final String TH_CLASS_HEADER_NAME_TH = "<th class='header'>Name</th>";
@@ -132,7 +133,10 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             SortedMap<String, Histogram> histograms = registry.getHistograms();
             boolean hasFractional = histograms.values().stream().anyMatch(ReportingRegistry::hasFractionalExtrema);
             try (ConsoleReporter reporter = ConsoleReporter.forRegistry(registry)
-                    .outputTo(new PrintStream(WriterOutputStream.builder().setWriter(printWriter).asSupplier().get()))
+                    .outputTo(new PrintStream(WriterOutputStream.builder()
+                            .setWriter(printWriter)
+                            .asSupplier()
+                            .get()))
                     .build()) {
                 reporter.report(
                         registry.getGauges(),
@@ -147,7 +151,10 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
         } else if (format == Format.JSON) {
             MetricRegistry registry = getConsolidatedRegistry();
             try (JSONReporter reporter = JSONReporter.forRegistry(registry)
-                    .outputTo(new PrintStream(WriterOutputStream.builder().setWriter(printWriter).asSupplier().get()))
+                    .outputTo(new PrintStream(WriterOutputStream.builder()
+                            .setWriter(printWriter)
+                            .asSupplier()
+                            .get()))
                     .build()) {
                 reporter.report();
             }
