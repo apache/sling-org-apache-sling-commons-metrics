@@ -22,10 +22,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Limits duplicate-metric warnings to once per name per minute using a bounded, thread-safe history.
- * Suppresses warnings for new names when the history is full and no expired entries can be removed.
- */
 final class CollisionWarnings {
     private static final int MAX_NAMES = 256;
     private static final long INTERVAL = TimeUnit.MINUTES.toNanos(1);

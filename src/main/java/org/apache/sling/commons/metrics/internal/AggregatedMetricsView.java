@@ -47,15 +47,6 @@ import org.slf4j.LoggerFactory;
 
 @Component(service = MetricsView.class)
 public final class AggregatedMetricsView implements MetricsView {
-
-    private static final Comparator<ServiceReference<MetricSource>> SOURCE_PREFERENCE =
-            Comparator.<ServiceReference<MetricSource>>comparingInt(
-                            reference -> integerProperty(reference, MetricSource.PRIORITY))
-                    .thenComparingInt(reference -> integerProperty(reference, Constants.SERVICE_RANKING))
-                    .reversed()
-                    .thenComparingLong(AggregatedMetricsView::originalId)
-                    .thenComparing(Comparator.reverseOrder());
-
     private static final Logger LOG = LoggerFactory.getLogger(AggregatedMetricsView.class);
     private final RankedServices<MetricRegistry> registries;
     private final RankedServices<MetricSource> sources;
@@ -83,6 +74,15 @@ public final class AggregatedMetricsView implements MetricsView {
                 failure.addSuppressed(cleanupFailure);
             }
             throw failure;
+        }
+    }
+
+    @Deactivate
+    void deactivate() {
+        try {
+            sources.close();
+        } finally {
+            registries.close();
         }
     }
 
@@ -127,17 +127,6 @@ public final class AggregatedMetricsView implements MetricsView {
             });
         }
     }
-
-    @Deactivate
-    void deactivate() {
-        try {
-            sources.close();
-        } finally {
-            registries.close();
-        }
-    }
-
-    // private helper methods.
 
     private void warnCollision(String qualified) {
         if (collisionWarnings.shouldWarn(qualified, System.nanoTime())) {
@@ -195,7 +184,18 @@ public final class AggregatedMetricsView implements MetricsView {
     }
 
     private static int comparePreference(ServiceReference<MetricSource> first, ServiceReference<MetricSource> second) {
-        return SOURCE_PREFERENCE.compare(first, second);
+        int priority = Integer.compare(
+                integerProperty(second, MetricSource.PRIORITY), integerProperty(first, MetricSource.PRIORITY));
+        if (priority != 0) {
+            return priority;
+        }
+        int rank = Integer.compare(
+                integerProperty(second, Constants.SERVICE_RANKING), integerProperty(first, Constants.SERVICE_RANKING));
+        if (rank != 0) {
+            return rank;
+        }
+        int id = Long.compare(originalId(first), originalId(second));
+        return id == 0 ? second.compareTo(first) : id;
     }
 
     private static int integerProperty(ServiceReference<?> reference, String key) {
@@ -212,13 +212,6 @@ public final class AggregatedMetricsView implements MetricsView {
         return new RegistryKey(registry, registry.isEmpty() ? originalId(reference) : 0L);
     }
 
-    // helper private classes
-
-    /**
-     * Tracks OSGi services and atomically publishes immutable snapshots ordered by the supplied preference.
-     *
-     * @param <T> tracked service type
-     */
     private static final class RankedServices<T> extends ServiceTracker<T, T> {
         private final AtomicReference<List<Map.Entry<ServiceReference<T>, T>>> snapshot =
                 new AtomicReference<>(List.of());
@@ -269,10 +262,6 @@ public final class AggregatedMetricsView implements MetricsView {
         }
     }
 
-    /**
-     * Buffers the first reading for each metric name so failed source collections can be discarded
-     * without publishing partial results or claiming metric names.
-     */
     private static final class Batch implements MetricSource.Sink {
         private final Map<String, MetricSource> readings = new LinkedHashMap<>();
         private final boolean rates;
