@@ -133,10 +133,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
             SortedMap<String, Histogram> histograms = registry.getHistograms();
             boolean hasFractional = histograms.values().stream().anyMatch(ReportingRegistry::hasFractionalExtrema);
             try (ConsoleReporter reporter = ConsoleReporter.forRegistry(registry)
-                    .outputTo(new PrintStream(WriterOutputStream.builder()
-                            .setWriter(printWriter)
-                            .asSupplier()
-                            .get()))
+                    .outputTo(new PrintStream(new WriterOutputStream(printWriter)))
                     .build()) {
                 reporter.report(
                         registry.getGauges(),
@@ -151,10 +148,7 @@ public class MetricWebConsolePlugin extends HttpServlet implements InventoryPrin
         } else if (format == Format.JSON) {
             MetricRegistry registry = getConsolidatedRegistry();
             try (JSONReporter reporter = JSONReporter.forRegistry(registry)
-                    .outputTo(new PrintStream(WriterOutputStream.builder()
-                            .setWriter(printWriter)
-                            .asSupplier()
-                            .get()))
+                    .outputTo(new PrintStream(new WriterOutputStream(printWriter)))
                     .build()) {
                 reporter.report();
             }
