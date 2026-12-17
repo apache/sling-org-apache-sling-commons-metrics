@@ -79,35 +79,6 @@ final class ReportingRegistry implements MetricSource.Sink {
         output.register(prefix + name, capturedMeter(count, rates.get()));
     }
 
-    private static Meter capturedMeter(long count, Rates reading) {
-        return new Meter() {
-            @Override
-            public long getCount() {
-                return count;
-            }
-
-            @Override
-            public double getMeanRate() {
-                return reading.mean();
-            }
-
-            @Override
-            public double getOneMinuteRate() {
-                return reading.oneMinute();
-            }
-
-            @Override
-            public double getFiveMinuteRate() {
-                return reading.fiveMinutes();
-            }
-
-            @Override
-            public double getFifteenMinuteRate() {
-                return reading.fifteenMinutes();
-            }
-        };
-    }
-
     /** Captures supported snapshot statistics in the instrument's original unit. */
     @Override
     public void histogram(String name, String type, long count, Distribution distribution) {
@@ -160,6 +131,35 @@ final class ReportingRegistry implements MetricSource.Sink {
         });
     }
 
+    private static Meter capturedMeter(long count, Rates reading) {
+        return new Meter() {
+            @Override
+            public long getCount() {
+                return count;
+            }
+
+            @Override
+            public double getMeanRate() {
+                return reading.mean();
+            }
+
+            @Override
+            public double getOneMinuteRate() {
+                return reading.oneMinute();
+            }
+
+            @Override
+            public double getFiveMinuteRate() {
+                return reading.fiveMinutes();
+            }
+
+            @Override
+            public double getFifteenMinuteRate() {
+                return reading.fifteenMinutes();
+            }
+        };
+    }
+
     private static boolean finiteRates(Rates rates) {
         return Double.isFinite(rates.mean())
                 && Double.isFinite(rates.oneMinute())
@@ -190,16 +190,16 @@ final class ReportingRegistry implements MetricSource.Sink {
     private static Number extremum(OptionalLong integral, Supplier<OptionalDouble> decimal, double factor) {
         if (integral.isPresent()) {
             if (factor == 1) {
-                return Long.valueOf(integral.getAsLong());
+                return integral.getAsLong();
             }
-            return Double.valueOf(integral.getAsLong() * factor);
+            return integral.getAsLong() * factor;
         }
         OptionalDouble reading = decimal.get();
         if (reading.isEmpty()) {
             return null;
         }
         double value = reading.getAsDouble() * factor;
-        return Double.isFinite(value) ? Double.valueOf(value) : null;
+        return Double.isFinite(value) ? value : null;
     }
 
     /** Retains the captured precision instead of narrowing to a Dropwizard long. */
@@ -218,6 +218,9 @@ final class ReportingRegistry implements MetricSource.Sink {
                 && (minimum(captured.snapshot) instanceof Double || maximum(captured.snapshot) instanceof Double);
     }
 
+    /**
+     * Exposes a captured count and snapshot to Dropwizard renderers without maintaining a reservoir.
+     */
     private static final class ReportingHistogram extends Histogram {
         private final long count;
         private final Snapshot snapshot;
@@ -239,7 +242,11 @@ final class ReportingRegistry implements MetricSource.Sink {
         }
     }
 
-    /** Holds only the statistics a reporting source can supply. */
+    /**
+     * Exposes captured percentiles and summary statistics as a Dropwizard snapshot.
+     * Preserves integral or fractional extrema internally; raw observations, reservoir size,
+     * and uncaptured percentiles are unsupported.
+     */
     private static final class ReportingSnapshot extends Snapshot {
         private static final double[] FRACTIONS = {0.5, 0.75, 0.95, 0.98, 0.99, 0.999};
         private final double[] values;

@@ -37,7 +37,11 @@ import org.osgi.framework.ServiceReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Bounds console gauge reads without queuing work behind blocked providers. */
+/**
+ * Runs console gauge reads on a bounded worker pool without queuing behind blocked providers.
+ * Shares in-flight reads for the same source and name, limits each caller's wait, and cancels
+ * reads when no callers remain. Failed, timed-out, or rejected reads yield no gauge.
+ */
 final class GaugeReads implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(GaugeReads.class);
 
@@ -126,6 +130,10 @@ final class GaugeReads implements AutoCloseable {
         }
     }
 
+    /**
+     * Tracks waiters and failure logging for a shared gauge evaluation.
+     * Keeps the read active until execution exits, even if cancellation completes the future earlier.
+     */
     private final class Reading extends FutureTask<Object> {
         private final GaugeKey key;
         private final AtomicBoolean failureLogged = new AtomicBoolean();
