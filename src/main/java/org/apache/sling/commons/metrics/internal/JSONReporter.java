@@ -214,9 +214,9 @@ class JSONReporter implements Reporter, Closeable {
         Snapshot snapshot = timer.getSnapshot();
 
         json.key("count").value(timer.getCount());
-        json.key("max").value(snapshot.getMax() * durationFactor);
+        json.key("max").value(ReportingRegistry.maximum(snapshot).doubleValue() * durationFactor);
         json.key("mean").value(snapshot.getMean() * durationFactor);
-        json.key("min").value(snapshot.getMin() * durationFactor);
+        json.key("min").value(ReportingRegistry.minimum(snapshot).doubleValue() * durationFactor);
 
         json.key("p50").value(snapshot.getMedian() * durationFactor);
         json.key("p75").value(snapshot.get75thPercentile() * durationFactor);
@@ -253,9 +253,9 @@ class JSONReporter implements Reporter, Closeable {
         json.key("count").value(e.getValue().getCount());
 
         Snapshot snapshot = e.getValue().getSnapshot();
-        json.key("max").value(snapshot.getMax());
+        json.key("max").value(ReportingRegistry.maximum(snapshot));
         json.key("mean").value(snapshot.getMean());
-        json.key("min").value(snapshot.getMin());
+        json.key("min").value(ReportingRegistry.minimum(snapshot));
         json.key("p50").value(snapshot.getMedian());
         json.key("p75").value(snapshot.get75thPercentile());
         json.key("p95").value(snapshot.get95thPercentile());

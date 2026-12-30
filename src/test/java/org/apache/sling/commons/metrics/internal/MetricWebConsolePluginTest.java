@@ -20,7 +20,6 @@ package org.apache.sling.commons.metrics.internal;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -29,12 +28,12 @@ import com.codahale.metrics.MetricRegistry;
 import jakarta.servlet.http.HttpServletRequest;
 import org.apache.felix.inventory.Format;
 import org.apache.felix.utils.json.JSONParser;
-import org.apache.sling.testing.mock.osgi.MockOsgi;
 import org.apache.sling.testing.mock.sling.junit5.SlingContext;
 import org.apache.sling.testing.mock.sling.junit5.SlingContextExtension;
 import org.htmlunit.WebClient;
 import org.htmlunit.html.HtmlPage;
 import org.htmlunit.html.HtmlTable;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -55,7 +54,14 @@ import static org.mockito.Mockito.verify;
 class MetricWebConsolePluginTest {
     public final SlingContext context = new SlingContext();
 
-    private MetricWebConsolePlugin plugin = new MetricWebConsolePlugin(context.bundleContext());
+    private AggregatedMetricsView view;
+    private MetricWebConsolePlugin plugin;
+
+    @AfterEach
+    void deactivatePlugin() {
+        plugin.deactivate();
+        view.deactivate();
+    }
 
     private static Map<String, Object> regProps(String name) {
         Map<String, Object> props = new HashMap<String, Object>();
@@ -86,8 +92,7 @@ class MetricWebConsolePluginTest {
         assertEquals(2, consolidated.getMetrics().size());
         assertTrue(consolidated.getMeters().containsKey("test2"));
 
-        // Duplicate metric in other registry should not fail. Warning log
-        // should be generated
+        // A duplicate metric in another registry appears only once.
         MetricRegistry reg3 = new MetricRegistry();
         reg3.meter("test2");
         context.registerService(MetricRegistry.class, reg3);
@@ -172,6 +177,7 @@ class MetricWebConsolePluginTest {
     }
 
     private void activatePlugin() {
-        MockOsgi.activate(plugin, context.bundleContext(), Collections.<String, Object>emptyMap());
+        view = new AggregatedMetricsView(context.bundleContext());
+        plugin = new MetricWebConsolePlugin(view);
     }
 }
